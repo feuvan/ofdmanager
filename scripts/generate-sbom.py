@@ -186,7 +186,7 @@ def collect_rust_components() -> tuple[
 
         comp: dict[str, Any] = {
             "bom-ref": bom_ref,
-            "type": "application" if name in ("ofd-cli", "ofd-desktop") else "library",
+            "type": "application" if name in ("ofdmanager-cli", "ofd-desktop") else "library",
             "name": name,
             "version": version,
             "scope": "required",
