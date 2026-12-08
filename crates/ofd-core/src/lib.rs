@@ -8,9 +8,9 @@
 //!
 //! ```no_run
 //! let bytes = std::fs::read("invoice.ofd").unwrap();
-//! let pkg = ofd_core::open(bytes).unwrap();
+//! let pkg = ofdmanager_core::open(bytes).unwrap();
 //! let doc = &pkg.documents[0];
-//! let bmp = ofd_core::render::render_page(doc, 0, 144.0).unwrap();
+//! let bmp = ofdmanager_core::render::render_page(doc, 0, 144.0).unwrap();
 //! assert_eq!(bmp.rgba.len(), (bmp.width * bmp.height * 4) as usize);
 //! ```
 

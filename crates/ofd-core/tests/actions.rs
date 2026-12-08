@@ -6,12 +6,12 @@
 //! §7 outline parser on real-world data: nodes parse, their goto-dest targets
 //! resolve to page indices, and the action behavior is modeled.
 
-use ofd_core::model::{ActionEvent, ActionKind, GotoTarget};
+use ofdmanager_core::model::{ActionEvent, ActionKind, GotoTarget};
 
 #[test]
 fn outline_goto_actions_parse_and_resolve() {
     let bytes = std::fs::read("../../fixtures/outline-actions.ofd").unwrap();
-    let pkg = ofd_core::parser::parse(bytes).unwrap();
+    let pkg = ofdmanager_core::parser::parse(bytes).unwrap();
     let doc = &pkg.documents[0];
 
     assert!(!doc.outline.is_empty(), "outline tree should be parsed");

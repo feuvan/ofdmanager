@@ -2,7 +2,7 @@
 //! generation for OFD documents.
 //!
 //! Pure Rust (no filesystem, threading, or UI dependencies): callers pass a
-//! parsed [`ofd_core::Document`] and write to any [`std::io::Write`] sink.
+//! parsed [`ofdmanager_core::Document`] and write to any [`std::io::Write`] sink.
 
 mod font;
 pub mod report;
@@ -20,7 +20,7 @@ use thiserror::Error;
 #[derive(Debug, Error)]
 pub enum PdfError {
     #[error("OFD error: {0}")]
-    Ofd(#[from] ofd_core::OfdError),
+    Ofd(#[from] ofdmanager_core::OfdError),
     #[error("invalid export option: {0}")]
     InvalidOption(String),
     #[error("PDF export cancelled")]

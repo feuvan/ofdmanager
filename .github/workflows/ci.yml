@@ -73,7 +73,7 @@ jobs:
           workspaces: ". -> target"
 
       - name: Clippy wasm32 crates
-        run: cargo clippy -p ofd-core -p ofd-pdf -p ofd-wasm --target wasm32-unknown-unknown --locked -- -D warnings
+        run: cargo clippy -p ofdmanager-core -p ofdmanager-pdf -p ofd-wasm --target wasm32-unknown-unknown --locked -- -D warnings
 
       - name: Install wasm-bindgen-cli
         run: |

@@ -7,9 +7,9 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
-use ofd_core::fonts::FontResolutionKind;
-use ofd_core::sign::{SignatureFormat, TrustStatus};
-use ofd_pdf::{
+use ofdmanager_core::fonts::FontResolutionKind;
+use ofdmanager_core::sign::{SignatureFormat, TrustStatus};
+use ofdmanager_pdf::{
     export_pdf, export_verification_report_json, export_verification_report_pdf, parse_page_range,
     PdfExportOptions, VerificationReportMeta,
 };
@@ -85,7 +85,7 @@ enum Commands {
         #[arg(long)]
         region: Option<String>,
         /// Optional non-standard text stem darkening factor (default 0.0)
-        #[arg(long, default_value_t = ofd_core::render::DEFAULT_STEM_DARKENING)]
+        #[arg(long, default_value_t = ofdmanager_core::render::DEFAULT_STEM_DARKENING)]
         stem: f32,
         /// Render in print mode (exclude annotations marked Print="false")
         #[arg(long)]
@@ -390,7 +390,7 @@ struct SelectedDocument {
     version: Option<String>,
     doc_type: Option<String>,
     document_count: usize,
-    doc: ofd_core::Document,
+    doc: ofdmanager_core::Document,
 }
 
 fn load_selected_document(
@@ -398,12 +398,12 @@ fn load_selected_document(
     doc_index: usize,
     version_id: Option<&str>,
 ) -> Result<SelectedDocument, Box<dyn std::error::Error>> {
-    let pkg = ofd_core::open(bytes.clone())?;
+    let pkg = ofdmanager_core::open(bytes.clone())?;
     let document_count = pkg.documents.len();
     let version = pkg.version;
     let doc_type = pkg.doc_type;
     if let Some(vid) = version_id {
-        let doc = ofd_core::open_version(bytes, doc_index, vid)?;
+        let doc = ofdmanager_core::open_version(bytes, doc_index, vid)?;
         return Ok(SelectedDocument {
             version,
             doc_type,
@@ -437,7 +437,8 @@ fn cmd_info(
     } = load_selected_document(bytes, doc_index, version_id)?;
 
     let fallback = load_fallback_fonts(&doc);
-    let mut resolver = ofd_core::fonts::FontResolver::with_bundled(&doc.resources.fonts, &fallback);
+    let mut resolver =
+        ofdmanager_core::fonts::FontResolver::with_bundled(&doc.resources.fonts, &fallback);
     let font_infos: Vec<FontInfoJson> = resolver
         .inspect_fonts(&doc.resources.fonts)
         .into_iter()
@@ -695,8 +696,8 @@ fn cmd_text(
     let doc = load_selected_document(bytes, doc_index, version_id)?.doc;
 
     let pages = match page {
-        Some(idx) => vec![ofd_core::text::extract_page_text(&doc, idx)?],
-        None => ofd_core::text::extract_document_text(&doc)?,
+        Some(idx) => vec![ofdmanager_core::text::extract_page_text(&doc, idx)?],
+        None => ofdmanager_core::text::extract_document_text(&doc)?,
     };
 
     if json {
@@ -775,14 +776,14 @@ fn cmd_render(
         }
     }
 
-    let opts = ofd_core::render::RenderOptions {
+    let opts = ofdmanager_core::render::RenderOptions {
         fallback_fonts: load_fallback_fonts(&doc),
         text_stem_darkening: stem,
         for_print,
         strict,
         ..Default::default()
     };
-    let bmp = ofd_core::render::render_page_with(&doc, page_index, dpi, &opts)?;
+    let bmp = ofdmanager_core::render::render_page_with(&doc, page_index, dpi, &opts)?;
 
     let (rgba, w, h) = match parsed_region {
         Some((x, y, rw, rh)) if x < bmp.width && y < bmp.height => {
@@ -871,7 +872,7 @@ fn load_ca_anchors_from_dir(
             .map(|s| s.to_ascii_lowercase());
         if ext.as_deref() == Some("crl") {
             if let Ok(raw) = std::fs::read(&path) {
-                crls_out.extend(ofd_core::sign::parse_crls_pem_or_der(&raw));
+                crls_out.extend(ofdmanager_core::sign::parse_crls_pem_or_der(&raw));
             }
             continue;
         }
@@ -882,7 +883,7 @@ fn load_ca_anchors_from_dir(
             continue;
         }
         if let Ok(raw) = std::fs::read(&path) {
-            anchors_out.extend(ofd_core::sign::parse_trust_anchors_pem_or_der(&raw));
+            anchors_out.extend(ofdmanager_core::sign::parse_trust_anchors_pem_or_der(&raw));
         }
     }
     Ok(())
@@ -938,13 +939,13 @@ fn cmd_trust(action: TrustCommands) -> Result<ExitCode, Box<dyn std::error::Erro
         } => {
             let dir = store_dir.unwrap_or_else(default_cli_trust_store_dir);
             let any_selected = roots || app_cas || crls;
-            let req = ofd_trust::SyncRequest {
+            let req = ofdmanager_trust::SyncRequest {
                 roots: if any_selected { roots } else { true },
                 app_cas: if any_selected { app_cas } else { true },
                 crls: if any_selected { crls } else { true },
                 force,
             };
-            let summary = ofd_trust::sync_official_trust_store(&dir, &req)?;
+            let summary = ofdmanager_trust::sync_official_trust_store(&dir, &req)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&summary)?);
             } else {
@@ -974,17 +975,17 @@ fn cmd_trust(action: TrustCommands) -> Result<ExitCode, Box<dyn std::error::Erro
         }
         TrustCommands::List { store_dir, json } => {
             let dir = store_dir.unwrap_or_else(default_cli_trust_store_dir);
-            let anchors = ofd_trust::list_anchors(&dir)?;
-            let crls = ofd_trust::list_crls(&dir)?;
-            let state = ofd_trust::load_sync_state(&dir);
+            let anchors = ofdmanager_trust::list_anchors(&dir)?;
+            let crls = ofdmanager_trust::list_crls(&dir)?;
+            let state = ofdmanager_trust::load_sync_state(&dir);
             if json {
                 #[derive(Serialize)]
                 #[serde(rename_all = "camelCase")]
                 struct TrustListJson {
                     store_dir: String,
-                    sync_state: ofd_trust::TrustSyncState,
-                    anchors: Vec<ofd_trust::StoredAnchorRecord>,
-                    crls: Vec<ofd_trust::StoredCrlRecord>,
+                    sync_state: ofdmanager_trust::TrustSyncState,
+                    anchors: Vec<ofdmanager_trust::StoredAnchorRecord>,
+                    crls: Vec<ofdmanager_trust::StoredCrlRecord>,
                 }
                 let payload = TrustListJson {
                     store_dir: dir.display().to_string(),
@@ -1041,7 +1042,7 @@ fn cmd_verify(
     let bytes = read_ofd(input)?;
     let (mut trust_anchors, mut crls) = if use_builtin_and_store {
         let store_dir = default_cli_trust_store_dir();
-        let mat = ofd_trust::load_effective_trust_material(&store_dir, true);
+        let mat = ofdmanager_trust::load_effective_trust_material(&store_dir, true);
         (mat.trust_anchors, mat.crls)
     } else {
         (Vec::new(), Vec::new())
@@ -1049,7 +1050,7 @@ fn cmd_verify(
     for ca_path in ca_files {
         let raw = std::fs::read(ca_path)
             .map_err(|e| format!("failed to read CA file {}: {e}", ca_path.display()))?;
-        let parsed = ofd_core::sign::parse_trust_anchors_pem_or_der(&raw);
+        let parsed = ofdmanager_core::sign::parse_trust_anchors_pem_or_der(&raw);
         if parsed.is_empty() {
             return Err(format!(
                 "CA file {} contains no valid X.509 or PKCS#7 (.p7b) certificates",
@@ -1062,7 +1063,7 @@ fn cmd_verify(
     for crl_path in crl_files {
         let raw = std::fs::read(crl_path)
             .map_err(|e| format!("failed to read CRL file {}: {e}", crl_path.display()))?;
-        let parsed = ofd_core::sign::parse_crls_pem_or_der(&raw);
+        let parsed = ofdmanager_core::sign::parse_crls_pem_or_der(&raw);
         if parsed.is_empty() {
             return Err(format!(
                 "CRL file {} contains no valid X.509 CRL",
@@ -1086,16 +1087,17 @@ fn cmd_verify(
                         .and_then(|s| s.to_str())
                         .is_some_and(|e| e.eq_ignore_ascii_case("crl"))
                     {
-                        crls.extend(ofd_core::sign::parse_crls_pem_or_der(&raw));
+                        crls.extend(ofdmanager_core::sign::parse_crls_pem_or_der(&raw));
                     } else {
-                        trust_anchors.extend(ofd_core::sign::parse_trust_anchors_pem_or_der(&raw));
+                        trust_anchors
+                            .extend(ofdmanager_core::sign::parse_trust_anchors_pem_or_der(&raw));
                     }
                 }
             }
         }
     }
 
-    let pkg = ofd_core::open(bytes.clone())?;
+    let pkg = ofdmanager_core::open(bytes.clone())?;
     if pkg.documents.is_empty() {
         return Err("OFD package contains no documents".into());
     }
@@ -1114,10 +1116,10 @@ fn cmd_verify(
         .iter()
         .flat_map(|document| document.signatures.iter().cloned())
         .collect();
-    let reports = ofd_core::sign::verify_with_options(
+    let reports = ofdmanager_core::sign::verify_with_options(
         bytes.clone(),
         &signatures,
-        ofd_core::sign::VerifyOptions {
+        ofdmanager_core::sign::VerifyOptions {
             trust_anchors,
             crls,
             ..Default::default()
@@ -1161,8 +1163,8 @@ fn cmd_verify(
     } else {
         for r in &reports {
             let kind = match r.sig_type {
-                ofd_core::model::SignatureType::Seal => "Seal",
-                ofd_core::model::SignatureType::Sign => "Sign",
+                ofdmanager_core::model::SignatureType::Seal => "Seal",
+                ofdmanager_core::model::SignatureType::Sign => "Sign",
             };
             let fmt = match r.format {
                 SignatureFormat::SesV4 => "GB/T 38540 SES v4",
@@ -1286,7 +1288,7 @@ fn read_ofd(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
     read_limited(
         file,
         declared,
-        ofd_core::container::ContainerLimits::default().max_archive_bytes,
+        ofdmanager_core::container::ContainerLimits::default().max_archive_bytes,
     )
 }
 
@@ -1349,7 +1351,7 @@ fn load_system_face(
 
 /// Load local OS exact declared fonts first, followed by SIL OFL 1.1 bundled
 /// fallback fonts and deduplicated common system CJK fonts.
-fn load_fallback_fonts(doc: &ofd_core::Document) -> Vec<Arc<Vec<u8>>> {
+fn load_fallback_fonts(doc: &ofdmanager_core::Document) -> Vec<Arc<Vec<u8>>> {
     let mut fonts = Vec::new();
     let mut font_bytes = 0u64;
 
@@ -1398,7 +1400,7 @@ fn load_fallback_fonts(doc: &ofd_core::Document) -> Vec<Arc<Vec<u8>>> {
     // 2. Append deterministic SIL OFL 1.1 bundled fallback fonts BEFORE large
     //    system CJK collections so Noto Serif/Sans SC are never starved.
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../ofd-core/assets/fonts");
-    for data in ofd_core::fonts::BUNDLED_OFL_FONTS
+    for data in ofdmanager_core::fonts::BUNDLED_OFL_FONTS
         .iter()
         .filter_map(|name| std::fs::read(dir.join(name)).ok())
     {
@@ -1458,7 +1460,7 @@ fn load_fallback_fonts(doc: &ofd_core::Document) -> Vec<Arc<Vec<u8>>> {
 
 fn pick_ofl_or_first_font(fonts: &[Arc<Vec<u8>>]) -> Option<Arc<Vec<u8>>> {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../ofd-core/assets/fonts");
-    for name in ofd_core::fonts::BUNDLED_OFL_FONTS {
+    for name in ofdmanager_core::fonts::BUNDLED_OFL_FONTS {
         if let Ok(data) = std::fs::read(dir.join(name)) {
             return Some(Arc::new(data));
         }

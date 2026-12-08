@@ -3,6 +3,7 @@ name = "ofd-desktop"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 description = "Cross-platform OFD Manager desktop application."
 
 [lib]
@@ -16,9 +17,9 @@ tauri-build = { version = "2.8.0", features = [] }
 cc = "1"
 
 [dependencies]
-ofd-core = { path = "../../../crates/ofd-core" }
-ofd-pdf = { path = "../../../crates/ofd-pdf" }
-ofd-trust = { path = "../../../crates/ofd-trust" }
+ofdmanager-core = { path = "../../../crates/ofd-core" }
+ofdmanager-pdf = { path = "../../../crates/ofd-pdf" }
+ofdmanager-trust = { path = "../../../crates/ofd-trust" }
 fontdb = { workspace = true, features = ["fs", "memmap", "fontconfig"] }
 image.workspace = true
 # Retained for image-only PDF compatibility alongside streaming ofd-pdf.

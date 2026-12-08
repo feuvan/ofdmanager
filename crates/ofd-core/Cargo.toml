@@ -1,9 +1,21 @@
 [package]
-name = "ofd-core"
+name = "ofdmanager-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Portable OFD (GB/T 33190-2016) parsing and rendering core. Bytes in, bitmap/model out."
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/ofdmanager-core"
+readme = "../../README_en.md"
+description = "Portable pure-Rust OFD (GB/T 33190-2016) parser, renderer, text extractor, and SM2/RSA/SES/CMS/CRL signature verifier."
+keywords = ["ofd", "gbt33190", "sm2", "invoice", "document"]
+categories = ["parsing", "graphics", "cryptography", "wasm"]
+include = [
+    "Cargo.toml",
+    "src/**",
+    "assets/roots/**",
+]
 
 [dependencies]
 zip.workspace = true

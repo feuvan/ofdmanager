@@ -1,12 +1,23 @@
 [package]
-name = "ofd-pdf"
+name = "ofdmanager-pdf"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Streaming searchable PDF and verification report generator for OFD documents."
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/ofdmanager-pdf"
+readme = "../../README_en.md"
+description = "Streaming searchable PDF and verification audit report generator for OFD (GB/T 33190) documents."
+keywords = ["ofd", "pdf", "gbt33190", "invoice", "document"]
+categories = ["encoding", "graphics", "wasm"]
+include = [
+    "Cargo.toml",
+    "src/**",
+]
 
 [dependencies]
-ofd-core = { path = "../ofd-core" }
+ofdmanager-core = { version = "0.5.1", path = "../ofd-core" }
 pdf-writer.workspace = true
 subsetter.workspace = true
 flate2.workspace = true

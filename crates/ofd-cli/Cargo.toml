@@ -1,13 +1,29 @@
 [package]
-name = "ofd-cli"
+name = "ofdmanager-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/ofdmanager-cli"
+readme = "../../README_en.md"
+description = "Command-line toolkit to inspect, extract text, render, verify SM2/RSA signatures, and convert OFD (GB/T 33190) files."
+keywords = ["ofd", "cli", "pdf", "sm2", "invoice"]
+categories = ["command-line-utilities", "parsing"]
+include = [
+    "Cargo.toml",
+    "src/**",
+]
+
+[[bin]]
+name = "ofd-cli"
+path = "src/main.rs"
 
 [dependencies]
-ofd-core = { path = "../ofd-core" }
-ofd-pdf = { path = "../ofd-pdf" }
-ofd-trust = { path = "../ofd-trust" }
+ofdmanager-core = { version = "0.5.1", path = "../ofd-core" }
+ofdmanager-pdf = { version = "0.5.1", path = "../ofd-pdf" }
+ofdmanager-trust = { version = "0.5.1", path = "../ofd-trust" }
 clap.workspace = true
 fontdb = { workspace = true, features = ["fs", "memmap", "fontconfig"] }
 image.workspace = true

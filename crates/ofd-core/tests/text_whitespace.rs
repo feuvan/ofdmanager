@@ -16,18 +16,18 @@
 
 use std::path::PathBuf;
 
-use ofd_core::model::{GraphicObject, TextObject};
+use ofdmanager_core::model::{GraphicObject, TextObject};
 
-fn parse_fixture(name: &str) -> ofd_core::OfdPackage {
+fn parse_fixture(name: &str) -> ofdmanager_core::OfdPackage {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../fixtures")
         .join(name);
     let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("read {name}: {e}"));
-    ofd_core::open(bytes).unwrap_or_else(|e| panic!("parse {name}: {e}"))
+    ofdmanager_core::open(bytes).unwrap_or_else(|e| panic!("parse {name}: {e}"))
 }
 
 /// Every `TextRun` on every page of the first document, in paint order.
-fn all_text_objects(pkg: &ofd_core::OfdPackage) -> Vec<&TextObject> {
+fn all_text_objects(pkg: &ofdmanager_core::OfdPackage) -> Vec<&TextObject> {
     fn collect<'a>(objects: &'a [GraphicObject], out: &mut Vec<&'a TextObject>) {
         for object in objects {
             match object {

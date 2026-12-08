@@ -3,8 +3,10 @@
 use std::collections::BTreeSet;
 use std::io::Write;
 
-use ofd_core::model::SignatureType;
-use ofd_core::sign::{CryptoStatus, DigestStatus, SignatureFormat, SignatureReport, TrustStatus};
+use ofdmanager_core::model::SignatureType;
+use ofdmanager_core::sign::{
+    CryptoStatus, DigestStatus, SignatureFormat, SignatureReport, TrustStatus,
+};
 use pdf_writer::{Content, Filter, Name, Pdf, Rect, Ref, Str, TextStr};
 use serde::Serialize;
 use sha2::Digest as _;

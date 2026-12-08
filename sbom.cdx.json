@@ -27950,33 +27950,6 @@
       ]
     },
     {
-      "bom-ref": "workspace:cargo:ofd-cli@0.5.1",
-      "type": "application",
-      "name": "ofd-cli",
-      "version": "0.5.1",
-      "scope": "required",
-      "group": "ofdmanager",
-      "licenses": [
-        {
-          "expression": "MIT OR Apache-2.0"
-        }
-      ]
-    },
-    {
-      "bom-ref": "workspace:cargo:ofd-core@0.5.1",
-      "type": "library",
-      "name": "ofd-core",
-      "version": "0.5.1",
-      "scope": "required",
-      "group": "ofdmanager",
-      "licenses": [
-        {
-          "expression": "MIT OR Apache-2.0"
-        }
-      ],
-      "description": "Portable OFD (GB/T 33190-2016) parsing and rendering core. Bytes in, bitmap/model out."
-    },
-    {
       "bom-ref": "workspace:cargo:ofd-desktop@0.5.1",
       "type": "application",
       "name": "ofd-desktop",
@@ -27989,20 +27962,6 @@
         }
       ],
       "description": "Cross-platform OFD Manager desktop application."
-    },
-    {
-      "bom-ref": "workspace:cargo:ofd-pdf@0.5.1",
-      "type": "library",
-      "name": "ofd-pdf",
-      "version": "0.5.1",
-      "scope": "required",
-      "group": "ofdmanager",
-      "licenses": [
-        {
-          "expression": "MIT OR Apache-2.0"
-        }
-      ],
-      "description": "Streaming searchable PDF and verification report generator for OFD documents."
     },
     {
       "bom-ref": "workspace:cargo:ofd-quicklook@0.5.1",
@@ -28019,20 +27978,6 @@
       "description": "Native macOS Quick Look renderer for OFD files: image-based preview PDF and thumbnail PNG behind a frozen C ABI."
     },
     {
-      "bom-ref": "workspace:cargo:ofd-trust@0.5.1",
-      "type": "library",
-      "name": "ofd-trust",
-      "version": "0.5.1",
-      "scope": "required",
-      "group": "ofdmanager",
-      "licenses": [
-        {
-          "expression": "MIT OR Apache-2.0"
-        }
-      ],
-      "description": "Persistent OFD trust store and official NRCAC/ChinaTax root CA, operating CA, and CRL synchronization."
-    },
-    {
       "bom-ref": "workspace:cargo:ofd-wasm@0.5.1",
       "type": "library",
       "name": "ofd-wasm",
@@ -28044,7 +27989,103 @@
           "expression": "MIT OR Apache-2.0"
         }
       ],
-      "description": "WebAssembly (wasm-bindgen) bindings for ofd-core and ofd-pdf — zero-upload browser OFD viewer, verifier, and PDF exporter."
+      "description": "WebAssembly (wasm-bindgen) bindings for ofdmanager-core and ofdmanager-pdf — zero-upload browser OFD viewer, verifier, and PDF exporter."
+    },
+    {
+      "bom-ref": "workspace:cargo:ofdmanager-cli@0.5.1",
+      "type": "application",
+      "name": "ofdmanager-cli",
+      "version": "0.5.1",
+      "scope": "required",
+      "group": "ofdmanager",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Command-line toolkit to inspect, extract text, render, verify SM2/RSA signatures, and convert OFD (GB/T 33190) files.",
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/feuvan/ofdmanager"
+        },
+        {
+          "type": "website",
+          "url": "https://feuvan.github.io/ofdmanager/"
+        }
+      ]
+    },
+    {
+      "bom-ref": "workspace:cargo:ofdmanager-core@0.5.1",
+      "type": "library",
+      "name": "ofdmanager-core",
+      "version": "0.5.1",
+      "scope": "required",
+      "group": "ofdmanager",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Portable pure-Rust OFD (GB/T 33190-2016) parser, renderer, text extractor, and SM2/RSA/SES/CMS/CRL signature verifier.",
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/feuvan/ofdmanager"
+        },
+        {
+          "type": "website",
+          "url": "https://feuvan.github.io/ofdmanager/"
+        }
+      ]
+    },
+    {
+      "bom-ref": "workspace:cargo:ofdmanager-pdf@0.5.1",
+      "type": "library",
+      "name": "ofdmanager-pdf",
+      "version": "0.5.1",
+      "scope": "required",
+      "group": "ofdmanager",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Streaming searchable PDF and verification audit report generator for OFD (GB/T 33190) documents.",
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/feuvan/ofdmanager"
+        },
+        {
+          "type": "website",
+          "url": "https://feuvan.github.io/ofdmanager/"
+        }
+      ]
+    },
+    {
+      "bom-ref": "workspace:cargo:ofdmanager-trust@0.5.1",
+      "type": "library",
+      "name": "ofdmanager-trust",
+      "version": "0.5.1",
+      "scope": "required",
+      "group": "ofdmanager",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Tamper-resistant OFD trust store and official NRCAC/ChinaTax root CA, operating CA, and CRL synchronization.",
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/feuvan/ofdmanager"
+        },
+        {
+          "type": "website",
+          "url": "https://feuvan.github.io/ofdmanager/"
+        }
+      ]
     },
     {
       "bom-ref": "workspace:npm:ofd-manager-desktop@0.5.1",
@@ -28102,13 +28143,13 @@
         "asset:font:NotoSerifSC-Bold.otf",
         "asset:font:NotoSerifSC-Regular.otf",
         "asset:font:OFL-1.1.txt",
-        "workspace:cargo:ofd-cli@0.5.1",
-        "workspace:cargo:ofd-core@0.5.1",
         "workspace:cargo:ofd-desktop@0.5.1",
-        "workspace:cargo:ofd-pdf@0.5.1",
         "workspace:cargo:ofd-quicklook@0.5.1",
-        "workspace:cargo:ofd-trust@0.5.1",
         "workspace:cargo:ofd-wasm@0.5.1",
+        "workspace:cargo:ofdmanager-cli@0.5.1",
+        "workspace:cargo:ofdmanager-core@0.5.1",
+        "workspace:cargo:ofdmanager-pdf@0.5.1",
+        "workspace:cargo:ofdmanager-trust@0.5.1",
         "workspace:npm:ofd-manager-desktop@0.5.1",
         "workspace:npm:ofd-manager-web@0.5.1"
       ]
@@ -34953,20 +34994,58 @@
       "dependsOn": []
     },
     {
-      "ref": "workspace:cargo:ofd-cli@0.5.1",
+      "ref": "workspace:cargo:ofd-desktop@0.5.1",
+      "dependsOn": [
+        "pkg:cargo/cc@1.4.0",
+        "pkg:cargo/fontdb@0.24.0",
+        "pkg:cargo/image@0.25.10",
+        "pkg:cargo/printpdf@0.12.5",
+        "pkg:cargo/serde@1.0.229",
+        "pkg:cargo/serde_json@1.0.157",
+        "pkg:cargo/sha2@0.10.9",
+        "pkg:cargo/sm3@0.4.2",
+        "pkg:cargo/tauri-build@2.8.0",
+        "pkg:cargo/tauri-plugin-dialog@2.9.0",
+        "pkg:cargo/tauri@2.13.0",
+        "workspace:cargo:ofdmanager-core@0.5.1",
+        "workspace:cargo:ofdmanager-pdf@0.5.1",
+        "workspace:cargo:ofdmanager-trust@0.5.1"
+      ]
+    },
+    {
+      "ref": "workspace:cargo:ofd-quicklook@0.5.1",
+      "dependsOn": [
+        "pkg:cargo/fontdb@0.24.0",
+        "pkg:cargo/image@0.25.10",
+        "pkg:cargo/printpdf@0.12.5",
+        "workspace:cargo:ofdmanager-core@0.5.1"
+      ]
+    },
+    {
+      "ref": "workspace:cargo:ofd-wasm@0.5.1",
+      "dependsOn": [
+        "pkg:cargo/serde@1.0.229",
+        "pkg:cargo/serde_json@1.0.157",
+        "pkg:cargo/wasm-bindgen@0.2.126",
+        "workspace:cargo:ofdmanager-core@0.5.1",
+        "workspace:cargo:ofdmanager-pdf@0.5.1"
+      ]
+    },
+    {
+      "ref": "workspace:cargo:ofdmanager-cli@0.5.1",
       "dependsOn": [
         "pkg:cargo/clap@4.6.7",
         "pkg:cargo/fontdb@0.24.0",
         "pkg:cargo/image@0.25.10",
         "pkg:cargo/serde@1.0.229",
         "pkg:cargo/serde_json@1.0.157",
-        "workspace:cargo:ofd-core@0.5.1",
-        "workspace:cargo:ofd-pdf@0.5.1",
-        "workspace:cargo:ofd-trust@0.5.1"
+        "workspace:cargo:ofdmanager-core@0.5.1",
+        "workspace:cargo:ofdmanager-pdf@0.5.1",
+        "workspace:cargo:ofdmanager-trust@0.5.1"
       ]
     },
     {
-      "ref": "workspace:cargo:ofd-core@0.5.1",
+      "ref": "workspace:cargo:ofdmanager-core@0.5.1",
       "dependsOn": [
         "pkg:cargo/base64@0.22.1",
         "pkg:cargo/der@0.7.10",
@@ -34990,26 +35069,7 @@
       ]
     },
     {
-      "ref": "workspace:cargo:ofd-desktop@0.5.1",
-      "dependsOn": [
-        "pkg:cargo/cc@1.4.0",
-        "pkg:cargo/fontdb@0.24.0",
-        "pkg:cargo/image@0.25.10",
-        "pkg:cargo/printpdf@0.12.5",
-        "pkg:cargo/serde@1.0.229",
-        "pkg:cargo/serde_json@1.0.157",
-        "pkg:cargo/sha2@0.10.9",
-        "pkg:cargo/sm3@0.4.2",
-        "pkg:cargo/tauri-build@2.8.0",
-        "pkg:cargo/tauri-plugin-dialog@2.9.0",
-        "pkg:cargo/tauri@2.13.0",
-        "workspace:cargo:ofd-core@0.5.1",
-        "workspace:cargo:ofd-pdf@0.5.1",
-        "workspace:cargo:ofd-trust@0.5.1"
-      ]
-    },
-    {
-      "ref": "workspace:cargo:ofd-pdf@0.5.1",
+      "ref": "workspace:cargo:ofdmanager-pdf@0.5.1",
       "dependsOn": [
         "pkg:cargo/flate2@1.1.9",
         "pkg:cargo/image@0.25.10",
@@ -35021,37 +35081,18 @@
         "pkg:cargo/sm3@0.4.2",
         "pkg:cargo/subsetter@0.2.6",
         "pkg:cargo/thiserror@1.0.69",
-        "workspace:cargo:ofd-core@0.5.1"
+        "workspace:cargo:ofdmanager-core@0.5.1"
       ]
     },
     {
-      "ref": "workspace:cargo:ofd-quicklook@0.5.1",
-      "dependsOn": [
-        "pkg:cargo/fontdb@0.24.0",
-        "pkg:cargo/image@0.25.10",
-        "pkg:cargo/printpdf@0.12.5",
-        "workspace:cargo:ofd-core@0.5.1"
-      ]
-    },
-    {
-      "ref": "workspace:cargo:ofd-trust@0.5.1",
+      "ref": "workspace:cargo:ofdmanager-trust@0.5.1",
       "dependsOn": [
         "pkg:cargo/reqwest@0.13.4",
         "pkg:cargo/serde@1.0.229",
         "pkg:cargo/serde_json@1.0.157",
         "pkg:cargo/sha2@0.10.9",
         "pkg:cargo/url@2.5.9",
-        "workspace:cargo:ofd-core@0.5.1"
-      ]
-    },
-    {
-      "ref": "workspace:cargo:ofd-wasm@0.5.1",
-      "dependsOn": [
-        "pkg:cargo/serde@1.0.229",
-        "pkg:cargo/serde_json@1.0.157",
-        "pkg:cargo/wasm-bindgen@0.2.126",
-        "workspace:cargo:ofd-core@0.5.1",
-        "workspace:cargo:ofd-pdf@0.5.1"
+        "workspace:cargo:ofdmanager-core@0.5.1"
       ]
     },
     {

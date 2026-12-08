@@ -1,12 +1,23 @@
 [package]
-name = "ofd-trust"
+name = "ofdmanager-trust"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Persistent OFD trust store and official NRCAC/ChinaTax root CA, operating CA, and CRL synchronization."
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/ofdmanager-trust"
+readme = "../../README_en.md"
+description = "Tamper-resistant OFD trust store and official NRCAC/ChinaTax root CA, operating CA, and CRL synchronization."
+keywords = ["ofd", "sm2", "x509", "crl", "pki"]
+categories = ["cryptography", "authentication"]
+include = [
+    "Cargo.toml",
+    "src/**",
+]
 
 [dependencies]
-ofd-core = { path = "../ofd-core" }
+ofdmanager-core = { version = "0.5.1", path = "../ofd-core" }
 reqwest = { version = "0.13.4", default-features = false, features = ["native-tls", "blocking", "json"] }
 serde.workspace = true
 serde_json.workspace = true

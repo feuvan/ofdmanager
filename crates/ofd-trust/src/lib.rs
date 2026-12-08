@@ -19,7 +19,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use ofd_core::sign::{
+use ofdmanager_core::sign::{
     builtin_app_ca_anchors, builtin_root_anchors, inspect_certificate_der, inspect_crl_der,
     parse_crls_pem_or_der, parse_trust_anchors_pem_or_der, verify_cert_chains_to_any,
     verify_cert_self_signed, verify_cert_signed_by_any, verify_crl_signed_by_any,

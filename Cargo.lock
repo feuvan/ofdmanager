@@ -2914,21 +2914,62 @@ dependencies = [
 ]
 
 [[package]]
-name = "ofd-cli"
+name = "ofd-desktop"
+version = "0.5.1"
+dependencies = [
+ "cc",
+ "fontdb",
+ "image",
+ "ofdmanager-core",
+ "ofdmanager-pdf",
+ "ofdmanager-trust",
+ "printpdf",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sm3 0.4.2",
+ "tauri",
+ "tauri-build",
+ "tauri-plugin-dialog",
+]
+
+[[package]]
+name = "ofd-quicklook"
+version = "0.5.1"
+dependencies = [
+ "fontdb",
+ "image",
+ "ofdmanager-core",
+ "printpdf",
+]
+
+[[package]]
+name = "ofd-wasm"
+version = "0.5.1"
+dependencies = [
+ "ofdmanager-core",
+ "ofdmanager-pdf",
+ "serde",
+ "serde_json",
+ "wasm-bindgen",
+]
+
+[[package]]
+name = "ofdmanager-cli"
 version = "0.5.1"
 dependencies = [
  "clap",
  "fontdb",
  "image",
- "ofd-core",
- "ofd-pdf",
- "ofd-trust",
+ "ofdmanager-core",
+ "ofdmanager-pdf",
+ "ofdmanager-trust",
  "serde",
  "serde_json",
 ]
 
 [[package]]
-name = "ofd-core"
+name = "ofdmanager-core"
 version = "0.5.1"
 dependencies = [
  "base64 0.22.1",
@@ -2953,32 +2994,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "ofd-desktop"
-version = "0.5.1"
-dependencies = [
- "cc",
- "fontdb",
- "image",
- "ofd-core",
- "ofd-pdf",
- "ofd-trust",
- "printpdf",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "sm3 0.4.2",
- "tauri",
- "tauri-build",
- "tauri-plugin-dialog",
-]
-
-[[package]]
-name = "ofd-pdf"
+name = "ofdmanager-pdf"
 version = "0.5.1"
 dependencies = [
  "flate2",
  "image",
- "ofd-core",
+ "ofdmanager-core",
  "pdf-writer",
  "serde",
  "serde_json",
@@ -2990,36 +3011,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "ofd-quicklook"
+name = "ofdmanager-trust"
 version = "0.5.1"
 dependencies = [
- "fontdb",
- "image",
- "ofd-core",
- "printpdf",
-]
-
-[[package]]
-name = "ofd-trust"
-version = "0.5.1"
-dependencies = [
- "ofd-core",
+ "ofdmanager-core",
  "reqwest",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "url",
-]
-
-[[package]]
-name = "ofd-wasm"
-version = "0.5.1"
-dependencies = [
- "ofd-core",
- "ofd-pdf",
- "serde",
- "serde_json",
- "wasm-bindgen",
 ]
 
 [[package]]

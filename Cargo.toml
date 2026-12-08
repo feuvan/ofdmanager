@@ -14,7 +14,9 @@ members = [
 version = "0.5.1"
 edition = "2021"
 license = "MIT OR Apache-2.0"
+authors = ["feuvan <feuvan@feuvan.net>"]
 repository = "https://github.com/feuvan/ofdmanager"
+homepage = "https://feuvan.github.io/ofdmanager/"
 
 [workspace.dependencies]
 # Container / XML

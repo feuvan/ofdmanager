@@ -2,16 +2,18 @@
 
 use std::path::PathBuf;
 
-use ofd_core::geom::{Matrix, Rect};
-use ofd_core::model::*;
-use ofd_core::text::{extract_document_text, extract_page_text, search_document, SearchOptions};
+use ofdmanager_core::geom::{Matrix, Rect};
+use ofdmanager_core::model::*;
+use ofdmanager_core::text::{
+    extract_document_text, extract_page_text, search_document, SearchOptions,
+};
 
 fn fixture_doc(name: &str) -> Document {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../fixtures")
         .join(name);
     let bytes = std::fs::read(&path).expect("read fixture");
-    let mut pkg = ofd_core::open(bytes).expect("parse fixture");
+    let mut pkg = ofdmanager_core::open(bytes).expect("parse fixture");
     pkg.documents.remove(0)
 }
 

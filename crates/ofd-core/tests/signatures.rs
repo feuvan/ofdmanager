@@ -4,7 +4,7 @@
 use std::io::{Cursor, Read, Write};
 use std::path::PathBuf;
 
-use ofd_core::sign::{CryptoStatus, SignatureFormat, TrustStatus};
+use ofdmanager_core::sign::{CryptoStatus, SignatureFormat, TrustStatus};
 
 fn fixture_bytes(name: &str) -> Vec<u8> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -64,11 +64,11 @@ fn verifies_real_ses_v4_v1_and_sm2_cms_fixtures() {
 
     for (name, expected_format, expect_all_integrity_ok, expected_crypto) in fixtures {
         let bytes = fixture_bytes(name);
-        let pkg = ofd_core::open(bytes.clone()).expect("open fixture");
+        let pkg = ofdmanager_core::open(bytes.clone()).expect("open fixture");
         let doc = &pkg.documents[0];
         assert!(!doc.signatures.is_empty(), "{name} should have signatures");
 
-        let reports = ofd_core::sign::verify(bytes, &doc.signatures).expect("verify");
+        let reports = ofdmanager_core::sign::verify(bytes, &doc.signatures).expect("verify");
         assert_eq!(reports.len(), doc.signatures.len());
 
         for r in &reports {
@@ -140,8 +140,8 @@ fn tampering_signature_xml_is_detected_by_data_hash_check() {
         writer.finish().unwrap();
     }
     let tampered = out.into_inner();
-    let pkg = ofd_core::open(tampered.clone()).unwrap();
-    let reports = ofd_core::sign::verify(tampered, &pkg.documents[0].signatures).unwrap();
+    let pkg = ofdmanager_core::open(tampered.clone()).unwrap();
+    let reports = ofdmanager_core::sign::verify(tampered, &pkg.documents[0].signatures).unwrap();
     assert_eq!(reports[0].data_hash_ok, Some(false));
     assert_eq!(reports[0].crypto_status, CryptoStatus::DataHashMismatch);
     assert!(!reports[0].crypto_ok());
@@ -151,7 +151,7 @@ fn tampering_signature_xml_is_detected_by_data_hash_check() {
 fn spoofing_seal_esl_without_touching_signed_value_is_detected() {
     // Pick a signed fixture that ships a separate Seal.esl referenced by Seal/BaseLoc.
     let orig = fixture_bytes("v4-ride-right.ofd");
-    let orig_pkg = ofd_core::open(orig.clone()).unwrap();
+    let orig_pkg = ofdmanager_core::open(orig.clone()).unwrap();
     let has_separate_esl = orig_pkg.documents[0].signatures.iter().any(|s| {
         s.seal_loc
             .as_deref()
@@ -184,8 +184,8 @@ fn spoofing_seal_esl_without_touching_signed_value_is_detected() {
         writer.finish().unwrap();
     }
     let spoofed = out.into_inner();
-    let pkg = ofd_core::open(spoofed.clone()).unwrap();
-    let reports = ofd_core::sign::verify(spoofed, &pkg.documents[0].signatures).unwrap();
+    let pkg = ofdmanager_core::open(spoofed.clone()).unwrap();
+    let reports = ofdmanager_core::sign::verify(spoofed, &pkg.documents[0].signatures).unwrap();
     assert!(!reports.is_empty());
     assert_eq!(
         reports[0].seal_crypto_status,

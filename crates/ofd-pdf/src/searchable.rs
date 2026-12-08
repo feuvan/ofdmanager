@@ -10,10 +10,10 @@ use std::sync::Arc;
 
 use image::codecs::jpeg::JpegEncoder;
 use image::ExtendedColorType;
-use ofd_core::geom::MM_PER_INCH;
-use ofd_core::model::{Document, OutlineItem};
-use ofd_core::render::{RenderLimits, RenderOptions, RenderSession};
-use ofd_core::text::{extract_page_text_with, PageText, TextExtractOptions};
+use ofdmanager_core::geom::MM_PER_INCH;
+use ofdmanager_core::model::{Document, OutlineItem};
+use ofdmanager_core::render::{RenderLimits, RenderOptions, RenderSession};
+use ofdmanager_core::text::{extract_page_text_with, PageText, TextExtractOptions};
 use pdf_writer::types::TextRenderingMode;
 use pdf_writer::{Content, Filter, Finish, Name, Pdf, Rect, Ref, Str, TextStr};
 

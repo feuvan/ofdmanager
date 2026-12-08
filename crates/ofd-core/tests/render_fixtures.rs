@@ -22,7 +22,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use image::imageops::FilterType;
-use ofd_core::render::RenderOptions;
+use ofdmanager_core::render::RenderOptions;
 
 /// Goldens were produced at 96 DPI (A4 width 210mm → ~794px).
 const GOLDEN_DPI: f32 = 96.0;
@@ -38,7 +38,7 @@ fn fixtures_dir() -> PathBuf {
 /// Deterministic SIL OFL 1.1 fallback fonts, if fetched (`scripts/fetch-fonts.sh`).
 fn fallback_fonts() -> Vec<Arc<Vec<u8>>> {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/fonts");
-    ofd_core::fonts::BUNDLED_OFL_FONTS
+    ofdmanager_core::fonts::BUNDLED_OFL_FONTS
         .iter()
         .filter_map(|n| std::fs::read(dir.join(n)).ok())
         .map(Arc::new)
@@ -234,7 +234,8 @@ fn fixtures_render_and_match_goldens() {
         fixtures += 1;
         let stem = path.file_stem().unwrap().to_string_lossy().to_string();
         let bytes = std::fs::read(&path).expect("read fixture");
-        let pkg = ofd_core::open(bytes).unwrap_or_else(|e| panic!("{stem}: parse failed: {e}"));
+        let pkg =
+            ofdmanager_core::open(bytes).unwrap_or_else(|e| panic!("{stem}: parse failed: {e}"));
         let doc = pkg
             .documents
             .first()
@@ -251,7 +252,7 @@ fn fixtures_render_and_match_goldens() {
                 strict: true,
                 ..Default::default()
             };
-            let error = ofd_core::render::render_page_with(doc, 0, GOLDEN_DPI, &strict_opts)
+            let error = ofdmanager_core::render::render_page_with(doc, 0, GOLDEN_DPI, &strict_opts)
                 .expect_err("known malformed fixture must fail strict rendering");
             assert_eq!(error.to_string(), expected, "{stem}: strict error changed");
         }
@@ -267,7 +268,7 @@ fn fixtures_render_and_match_goldens() {
         // Smoke: every page renders non-blank.
         assert!(!doc.pages.is_empty(), "{stem}: no pages parsed");
         for i in 0..doc.pages.len() {
-            let bmp = ofd_core::render::render_page_with(doc, i, GOLDEN_DPI, &opts)
+            let bmp = ofdmanager_core::render::render_page_with(doc, i, GOLDEN_DPI, &opts)
                 .unwrap_or_else(|e| panic!("{stem} page {i}: render failed: {e}"));
             assert!(
                 bmp.width > 0 && bmp.height > 0,
@@ -287,7 +288,8 @@ fn fixtures_render_and_match_goldens() {
             if !golden.exists() {
                 continue;
             }
-            let bmp = ofd_core::render::render_page_with(doc, page, GOLDEN_DPI, &opts).unwrap();
+            let bmp =
+                ofdmanager_core::render::render_page_with(doc, page, GOLDEN_DPI, &opts).unwrap();
             let golden_image =
                 image::open(&golden).unwrap_or_else(|e| panic!("open {}: {e}", golden.display()));
             assert!(

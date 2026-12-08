@@ -1,5 +1,5 @@
 mod print;
-use ofd_trust as trust_store;
+use ofdmanager_trust as trust_store;
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -13,7 +13,7 @@ use std::{
 };
 
 use image::ImageEncoder;
-use ofd_core::{
+use ofdmanager_core::{
     fonts::FontResolutionKind,
     geom::Rect,
     model::{
@@ -27,7 +27,7 @@ use ofd_core::{
         TextExtractOptions,
     },
 };
-use ofd_pdf::{
+use ofdmanager_pdf::{
     export_pdf as export_streaming_pdf, export_verification_report_json,
     export_verification_report_pdf, parse_page_range, PdfError, PdfExportOptions,
     VerificationReportMeta,
@@ -52,7 +52,7 @@ const MAX_EXPORT_DPI: f32 = 600.0;
 const MAX_VIEWPORT_DPI: f32 = 360.0;
 const MAX_BATCH_EXPORT_FILES: usize = 256;
 const MAX_RENDER_CACHE_BYTES: usize = 64 * 1024 * 1024;
-const MM_PER_INCH: f32 = ofd_core::geom::MM_PER_INCH;
+const MM_PER_INCH: f32 = ofdmanager_core::geom::MM_PER_INCH;
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 static BUNDLED_FONTS: OnceLock<Vec<Arc<Vec<u8>>>> = OnceLock::new();
@@ -120,21 +120,21 @@ struct LoadedDocument {
     doc_index: usize,
     documents_meta: Vec<DocBodySummaryDto>,
     active_version_id: Option<String>,
-    document: Arc<ofd_core::Document>,
+    document: Arc<ofdmanager_core::Document>,
     fallback_fonts: Vec<Arc<Vec<u8>>>,
     renderer: Mutex<DocumentRenderer>,
     render_cache: Mutex<RenderCache>,
     page_text_cache: Mutex<HashMap<usize, Arc<PageTextDto>>>,
-    extracted_pages_cache: Mutex<Option<Arc<Vec<ofd_core::text::PageText>>>>,
+    extracted_pages_cache: Mutex<Option<Arc<Vec<ofdmanager_core::text::PageText>>>>,
     font_substitutions: Vec<FontSubstitutionDto>,
 }
 
 impl LoadedDocument {
-    fn document(&self) -> &ofd_core::Document {
+    fn document(&self) -> &ofdmanager_core::Document {
         &self.document
     }
 
-    fn page_area(&self, page_index: usize) -> Result<ofd_core::geom::Rect, String> {
+    fn page_area(&self, page_index: usize) -> Result<ofdmanager_core::geom::Rect, String> {
         let document = self.document();
         let page = document
             .pages
@@ -832,7 +832,7 @@ async fn search_document(
     .map_err(|e| format!("文档搜索任务异常：{e}"))?
 }
 
-fn signature_parse_warnings(document: &ofd_core::model::Document) -> Vec<&str> {
+fn signature_parse_warnings(document: &ofdmanager_core::model::Document) -> Vec<&str> {
     document
         .warnings
         .iter()
@@ -959,9 +959,9 @@ fn load_effective_trust_material(
     let mut material = match store_dir {
         Some(dir) => trust_store::load_effective_trust_material(dir, true),
         None => trust_store::EffectiveTrustMaterial {
-            trust_anchors: ofd_core::sign::builtin_root_anchors()
+            trust_anchors: ofdmanager_core::sign::builtin_root_anchors()
                 .into_iter()
-                .chain(ofd_core::sign::builtin_app_ca_anchors())
+                .chain(ofdmanager_core::sign::builtin_app_ca_anchors())
                 .map(|b| b.der)
                 .collect(),
             crls: Vec::new(),
@@ -974,7 +974,7 @@ fn load_effective_trust_material(
         }
         let bytes =
             std::fs::read(trimmed).map_err(|e| format!("无法读取 CA 证书文件 {trimmed}：{e}"))?;
-        let parsed = ofd_core::sign::parse_trust_anchors_pem_or_der(&bytes);
+        let parsed = ofdmanager_core::sign::parse_trust_anchors_pem_or_der(&bytes);
         if parsed.is_empty() {
             return Err(format!(
                 "文件 {trimmed} 中未包含有效的 X.509 / PKCS#7 (.p7b) 证书"
@@ -1003,10 +1003,10 @@ async fn verify_document(
                 sig_warnings.join("；")
             ));
         }
-        let reports = ofd_core::sign::verify_with_options(
+        let reports = ofdmanager_core::sign::verify_with_options(
             loaded.bytes.clone(),
             &document.signatures,
-            ofd_core::sign::VerifyOptions {
+            ofdmanager_core::sign::VerifyOptions {
                 trust_anchors: material.trust_anchors,
                 crls: material.crls,
                 ..Default::default()
@@ -1040,10 +1040,10 @@ async fn export_verification_report(
                 sig_warnings.join("；")
             ));
         }
-        let reports = ofd_core::sign::verify_with_options(
+        let reports = ofdmanager_core::sign::verify_with_options(
             loaded.bytes.clone(),
             &document.signatures,
-            ofd_core::sign::VerifyOptions {
+            ofdmanager_core::sign::VerifyOptions {
                 trust_anchors: material.trust_anchors,
                 crls: material.crls,
                 ..Default::default()
@@ -1494,8 +1494,8 @@ fn build_loaded_document_from_bytes(
     version_id: Option<&str>,
     resource_dir: Option<PathBuf>,
 ) -> Result<LoadedDocument, String> {
-    let mut package =
-        ofd_core::open(bytes.clone()).map_err(|error| format!("无法解析 OFD 文档：{error}"))?;
+    let mut package = ofdmanager_core::open(bytes.clone())
+        .map_err(|error| format!("无法解析 OFD 文档：{error}"))?;
     if package.documents.is_empty() {
         return Err("OFD 容器内不包含任何文档".to_string());
     }
@@ -1521,7 +1521,7 @@ fn build_loaded_document_from_bytes(
         .map(str::to_string);
     let document = if let Some(ref vid) = active_version_id {
         Arc::new(
-            ofd_core::open_version(bytes.clone(), doc_index, vid)
+            ofdmanager_core::open_version(bytes.clone(), doc_index, vid)
                 .map_err(|error| format!("无法打开历史版本 {vid}：{error}"))?,
         )
     } else {
@@ -1567,7 +1567,7 @@ fn build_loaded_document_from_bytes(
 }
 
 fn read_limited(path: &Path) -> Result<Vec<u8>, String> {
-    let limit = ofd_core::container::ContainerLimits::default().max_archive_bytes;
+    let limit = ofdmanager_core::container::ContainerLimits::default().max_archive_bytes;
     let file = File::open(path).map_err(|error| format!("无法打开文档：{error}"))?;
     let declared = file
         .metadata()
@@ -1829,7 +1829,7 @@ fn extract_action_links(
     page_index: usize,
     page_origin: (f32, f32),
     host_boundary: Option<Rect>,
-    document: &ofd_core::Document,
+    document: &ofdmanager_core::Document,
     page_id_to_index: &HashMap<u64, usize>,
     out: &mut Vec<PageLinkDto>,
 ) {
@@ -1946,7 +1946,7 @@ fn collect_object_links(
     objects: &[GraphicObject],
     page_index: usize,
     page_origin: (f32, f32),
-    document: &ofd_core::Document,
+    document: &ofdmanager_core::Document,
     page_id_to_index: &HashMap<u64, usize>,
     out: &mut Vec<PageLinkDto>,
 ) {
@@ -2048,7 +2048,7 @@ fn extract_page_links(
     links
 }
 
-fn page_text_to_dto(pt: &ofd_core::text::PageText) -> PageTextDto {
+fn page_text_to_dto(pt: &ofdmanager_core::text::PageText) -> PageTextDto {
     let mut spans = Vec::new();
     for line in &pt.lines {
         for s in &line.spans {
@@ -2072,7 +2072,7 @@ fn page_text_to_dto(pt: &ofd_core::text::PageText) -> PageTextDto {
     }
 }
 
-fn signature_report_to_dto(report: ofd_core::sign::SignatureReport) -> SignatureReportDto {
+fn signature_report_to_dto(report: ofdmanager_core::sign::SignatureReport) -> SignatureReportDto {
     let integrity_ok = report.integrity_ok();
     let (crypto_status, crypto_detail) = map_crypto_status(&report.crypto_status);
     let seal_crypto_status = report
@@ -2158,7 +2158,7 @@ fn map_crypto_status(status: &CryptoStatus) -> (&'static str, Option<String>) {
     }
 }
 
-fn encode_png(bitmap: ofd_core::Bitmap) -> Result<Vec<u8>, String> {
+fn encode_png(bitmap: ofdmanager_core::Bitmap) -> Result<Vec<u8>, String> {
     let mut png = Vec::new();
     image::codecs::png::PngEncoder::new(&mut png)
         .write_image(
@@ -2414,7 +2414,10 @@ fn resolve_conflict_path(target: &Path, policy: &str) -> Option<PathBuf> {
     Some(target.to_path_buf())
 }
 
-fn constrained_export_dpi(document: &ofd_core::Document, requested: f32) -> Result<f32, String> {
+fn constrained_export_dpi(
+    document: &ofdmanager_core::Document,
+    requested: f32,
+) -> Result<f32, String> {
     let total_area = document.pages.iter().try_fold(0.0_f64, |sum, page| {
         let area = page
             .area
@@ -2519,7 +2522,7 @@ fn load_system_face(
 }
 
 fn load_fallback_fonts(
-    document: &ofd_core::Document,
+    document: &ofdmanager_core::Document,
     resource_dir: Option<&Path>,
 ) -> Vec<Arc<Vec<u8>>> {
     let mut fonts: Vec<Arc<Vec<u8>>> = Vec::new();
@@ -2636,7 +2639,7 @@ fn load_bundled_fonts(resource_dir: Option<&Path>) -> Vec<Arc<Vec<u8>>> {
         .into_iter()
         .chain(std::iter::once(manifest_dir));
     for directory in directories {
-        for name in ofd_core::fonts::BUNDLED_OFL_FONTS {
+        for name in ofdmanager_core::fonts::BUNDLED_OFL_FONTS {
             let Ok(data) = std::fs::read(directory.join(name)) else {
                 continue;
             };

@@ -6,16 +6,16 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use ofd_core::geom::Rect;
-use ofd_core::model::*;
-use ofd_pdf::{
+use ofdmanager_core::geom::Rect;
+use ofdmanager_core::model::*;
+use ofdmanager_pdf::{
     export_pdf, export_verification_report_json, export_verification_report_pdf, parse_page_range,
     PdfError, PdfExportOptions, VerificationReportMeta,
 };
 
 fn ofl_fonts() -> Vec<Arc<Vec<u8>>> {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../ofd-core/assets/fonts");
-    ofd_core::fonts::BUNDLED_OFL_FONTS
+    ofdmanager_core::fonts::BUNDLED_OFL_FONTS
         .iter()
         .filter_map(|n| std::fs::read(dir.join(n)).ok())
         .map(Arc::new)
@@ -47,7 +47,7 @@ fn exports_searchable_pdf_verified_by_pdftotext_and_pdfinfo() {
     assert!(!fonts.is_empty(), "run scripts/fetch-fonts.sh first");
 
     let bytes = fixture_bytes("invoice-like.ofd");
-    let pkg = ofd_core::open(bytes).unwrap();
+    let pkg = ofdmanager_core::open(bytes).unwrap();
     let doc = &pkg.documents[0];
 
     let mut out = Vec::new();
@@ -151,9 +151,9 @@ fn generates_vector_verification_report_pdf_and_json() {
     assert!(!fonts.is_empty());
 
     let bytes = fixture_bytes("v4-ride-right.ofd");
-    let pkg = ofd_core::open(bytes.clone()).unwrap();
+    let pkg = ofdmanager_core::open(bytes.clone()).unwrap();
     let doc = &pkg.documents[0];
-    let reports = ofd_core::sign::verify(bytes.clone(), &doc.signatures).unwrap();
+    let reports = ofdmanager_core::sign::verify(bytes.clone(), &doc.signatures).unwrap();
     let meta = VerificationReportMeta::from_bytes(
         "v4-ride-right.ofd",
         &bytes,

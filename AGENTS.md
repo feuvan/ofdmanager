@@ -26,7 +26,7 @@ scripts/                # fetch-fonts.sh, build-wasm.sh, build-quicklook.sh, gen
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
-cargo test -p ofd-core --test render_fixtures --locked
+cargo test -p ofdmanager-core --test render_fixtures --locked
 npm --prefix apps/desktop run lint && npm --prefix apps/desktop run test && npm --prefix apps/desktop run build
 scripts/build-wasm.sh && npm --prefix apps/web run lint && npm --prefix apps/web run build
 python3 scripts/generate-sbom.py --check    # regenerate without --check after Cargo.lock/package-lock changes

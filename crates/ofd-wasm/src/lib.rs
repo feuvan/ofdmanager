@@ -11,7 +11,7 @@
 use std::io::Cursor;
 use std::sync::Arc;
 
-use ofd_core::{
+use ofdmanager_core::{
     fonts::FontResolutionKind,
     geom::Rect,
     model::{Document, OutlineItem, SignatureType},
@@ -26,7 +26,7 @@ use ofd_core::{
         SearchOptions, TextExtractOptions,
     },
 };
-use ofd_pdf::{
+use ofdmanager_pdf::{
     export_pdf as export_streaming_pdf, export_verification_report_json,
     export_verification_report_pdf, PdfExportOptions, VerificationReportMeta,
 };
@@ -344,7 +344,7 @@ fn map_signature_report(r: SignatureReport) -> SignatureReportDto {
 impl OfdWebSession {
     fn open_internal(ofd_bytes: Vec<u8>) -> Result<Self, String> {
         let package =
-            ofd_core::open(ofd_bytes.clone()).map_err(|e| format!("无法解析 OFD：{e}"))?;
+            ofdmanager_core::open(ofd_bytes.clone()).map_err(|e| format!("无法解析 OFD：{e}"))?;
         let pkg_version = package.version;
         let pkg_doc_type = package.doc_type;
         let documents: Vec<Arc<Document>> = package.documents.into_iter().map(Arc::new).collect();
@@ -548,7 +548,7 @@ impl OfdWebSession {
     ) -> Result<String, JsValue> {
         let next_doc = if let Some(ref vid) = version_id {
             Arc::new(
-                ofd_core::open_version(self.bytes.clone(), doc_index, vid)
+                ofdmanager_core::open_version(self.bytes.clone(), doc_index, vid)
                     .map_err(|e| err_js(format!("无法切换历史版本 {vid}：{e}")))?,
             )
         } else {

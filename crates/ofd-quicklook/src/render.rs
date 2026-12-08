@@ -20,11 +20,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use image::ImageEncoder;
-use ofd_core::container::ContainerLimits;
-use ofd_core::geom::{Rect, MM_PER_INCH};
-use ofd_core::model::{Document, Font};
-use ofd_core::render::{RenderLimits, RenderOptions, RenderSession};
-use ofd_core::OfdPackage;
+use ofdmanager_core::container::ContainerLimits;
+use ofdmanager_core::geom::{Rect, MM_PER_INCH};
+use ofdmanager_core::model::{Document, Font};
+use ofdmanager_core::render::{RenderLimits, RenderOptions, RenderSession};
+use ofdmanager_core::OfdPackage;
 use printpdf::{
     ImageCompression, ImageOptimizationOptions, Mm, Op, PdfDocument, PdfPage, PdfSaveOptions,
     RawImage, RawImageData, RawImageFormat, XObjectTransform,
@@ -64,7 +64,7 @@ const MAX_FALLBACK_FONT_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Family names tried against the system font database, in order. Mirrors the
 /// desktop app's list (sans the bundled fonts, which a sandboxed appex cannot
-/// read). [`ofd_core::fonts`] applies its own aliases on top of these.
+/// read). [`ofdmanager_core::fonts`] applies its own aliases on top of these.
 const COMMON_FALLBACK_FAMILIES: &[&str] = &[
     "Songti SC",
     "STSong",
@@ -269,7 +269,7 @@ struct LoadedDocument {
 impl LoadedDocument {
     fn load(path: &Path) -> Result<Self, Error> {
         let bytes = read_limited(path)?;
-        let package = ofd_core::open_with_limits(bytes, ContainerLimits::default())
+        let package = ofdmanager_core::open_with_limits(bytes, ContainerLimits::default())
             .map_err(|error| Error::Container(format!("cannot parse OFD package: {error}")))?;
         Ok(Self {
             path: path.to_path_buf(),
@@ -298,7 +298,7 @@ impl LoadedDocument {
 }
 
 /// Read the OFD file, refusing archives larger than the container default limit
-/// (the same bound [`ofd_core::open`] enforces).
+/// (the same bound [`ofdmanager_core::open`] enforces).
 fn read_limited(path: &Path) -> Result<Vec<u8>, Error> {
     let limits = ContainerLimits::default();
     let file = File::open(path)
@@ -524,18 +524,18 @@ fn rgba_to_rgb(rgba: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ofd_core::model::PageArea;
+    use ofdmanager_core::model::PageArea;
 
     fn doc_with_pages(areas: &[Rect]) -> Document {
         Document {
             pages: areas
                 .iter()
-                .map(|area| ofd_core::model::Page {
+                .map(|area| ofdmanager_core::model::Page {
                     area: Some(PageArea {
                         physical_box: Some(*area),
                         ..PageArea::default()
                     }),
-                    ..ofd_core::model::Page::default()
+                    ..ofdmanager_core::model::Page::default()
                 })
                 .collect(),
             ..Document::default()

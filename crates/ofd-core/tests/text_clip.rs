@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 
-use ofd_core::geom::{Matrix, Rect};
-use ofd_core::model::*;
-use ofd_core::render::{render_page_with, RenderOptions};
+use ofdmanager_core::geom::{Matrix, Rect};
+use ofdmanager_core::model::*;
+use ofdmanager_core::render::{render_page_with, RenderOptions};
 
 fn fixtures_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures")
@@ -10,7 +10,8 @@ fn fixtures_dir() -> PathBuf {
 
 #[test]
 fn text_shape_rasterizes_into_clip_mask() {
-    let package = ofd_core::open(std::fs::read(fixtures_dir().join("zsbk.ofd")).unwrap()).unwrap();
+    let package =
+        ofdmanager_core::open(std::fs::read(fixtures_dir().join("zsbk.ofd")).unwrap()).unwrap();
     let source_font = package.documents[0]
         .resources
         .fonts
@@ -18,7 +19,7 @@ fn text_shape_rasterizes_into_clip_mask() {
         .find(|font| font.id == 766)
         .expect("fixture embedded font")
         .clone();
-    let prepared = ofd_core::cff::usable_font(source_font.data.as_deref().unwrap()).unwrap();
+    let prepared = ofdmanager_core::cff::usable_font(source_font.data.as_deref().unwrap()).unwrap();
     let face = skrifa::FontRef::from_index(&prepared.data, 0).unwrap();
     let metrics = {
         use skrifa::MetadataProvider;
