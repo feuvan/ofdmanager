@@ -6,9 +6,14 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Release tag, for example v0.5.0
+        description: Release tag, for example v0.5.2
         required: true
         type: string
+      publish_crates:
+        description: Publish workspace crates to crates.io via OIDC Trusted Publishing
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -213,3 +218,31 @@ jobs:
             SHA256SUMS.txt \
             --repo "${{ github.repository }}" \
             --clobber
+
+  publish-crates:
+    name: Publish crates to crates.io (OIDC)
+    needs: [checksums]
+    if: github.ref_type == 'tag' || inputs.publish_crates == true
+    permissions:
+      contents: read
+      id-token: write
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+
+      - name: Authenticate with crates.io (Trusted Publishing)
+        id: crates-auth
+        uses: rust-lang/crates-io-auth-action@v1
+
+      - name: Publish ofdmanager-* crates in dependency order
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.crates-auth.outputs.token }}
+        run: cargo publish --workspace --locked
