@@ -5,12 +5,12 @@ Fixed-layout Document* (GB/T 33190-2016), China's national fixed-layout document
 standard used for VAT e-invoices, airline e-tickets, certificates, and official
 government documents.
 
-[中文](README.md)
+[中文](README.md) · [**Live WebAssembly Demo (Zero-Upload, Offline)**](https://feuvan.github.io/ofdmanager/)
 
 The core architecture implements faithful OFD **parsing, rendering, cryptographic
 verification, and PDF conversion** once in portable Rust, powering a full-featured
-CLI, a cross-platform Tauri v2 desktop app (macOS / Windows / Linux), and native
-macOS Quick Look extensions.
+CLI, a cross-platform Tauri v2 desktop app (macOS / Windows / Linux), a **pure
+client-side WebAssembly web viewer**, and native macOS Quick Look extensions.
 
 > Status: **v0.5.0 — production-ready for daily use.** Validated against real-world
 > VAT e-invoices, airline itineraries, certificates, multi-version official
@@ -27,9 +27,14 @@ macOS Quick Look extensions.
   HTTPS sync engine for NRCAC roots, operating CAs, and CRLs.
 - **`crates/ofd-cli`**: Command-line toolkit (`info`, `text`, `render`, `convert`,
   `verify`, `trust sync/list`).
+- **`crates/ofd-wasm`**: `wasm-bindgen` bindings compiling `ofd-core` + `ofd-pdf`
+  for `wasm32-unknown-unknown` in-browser execution.
 - **`crates/ofd-quicklook`**: C-ABI static library backing the macOS Quick Look
   extensions.
 - **`apps/desktop`**: Cross-platform Tauri v2 + React + TypeScript desktop app.
+- **`apps/web`**: Standalone zero-upload Vite + React + WebAssembly browser viewer
+  & verifier (deployed to [GitHub Pages](https://feuvan.github.io/ofdmanager/) and
+  packaged as a portable static bundle on GitHub Releases).
 
 ## macOS preview
 

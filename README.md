@@ -4,11 +4,11 @@
 （GB/T 33190-2016），是中国广泛用于电子发票、民航行程单、电子证照和政务
 公文的国家固定版式文档标准。
 
-[English](README_en.md)
+[English](README_en.md) · [**在线 WebAssembly 离线体验（零上传）**](https://feuvan.github.io/ofdmanager/)
 
 项目以可移植的纯 Rust 核心实现高保真 OFD **解析、渲染、验签与 PDF 转换**，
 并在此基础上构建命令行工具、跨平台 Tauri v2 桌面应用（macOS / Windows /
-Linux）以及 macOS Quick Look 原生预览扩展。
+Linux）、**纯浏览器 WebAssembly 静态离线应用**以及 macOS Quick Look 原生预览扩展。
 
 > 当前状态：**v0.5.0，可用于日常生产环境**。引擎已覆盖主流电子发票、民航
 > 行程单、电子证照与多版本政务公文，并通过 30 组黄金图像回归测试与真实
@@ -25,8 +25,12 @@ Linux）以及 macOS Quick Look 原生预览扩展。
   电子认证根证书、运营 CA、注销列表 CRL 自动与手工同步）。
 - **`crates/ofd-cli`**：全功能命令行工具，支持 `info`、`text`、`render`、
   `convert`、`verify` 与 `trust sync/list`。
+- **`crates/ofd-wasm`**：面向 `wasm32-unknown-unknown` 的 `wasm-bindgen` 绑定，
+  将 `ofd-core` + `ofd-pdf` 完整编译至浏览器端运行。
 - **`crates/ofd-quicklook`**：为 macOS Quick Look 扩展提供 C ABI 的渲染静态库。
 - **`apps/desktop`**：基于 Tauri v2、React 与 TypeScript 的跨平台桌面应用。
+- **`apps/web`**：基于 Vite + React + WebAssembly 的零上传纯前端静态阅读与验签应用
+  （自动发布至 [GitHub Pages](https://feuvan.github.io/ofdmanager/) 及 GitHub Release 离线静态包）。
 
 ## macOS 首页截图
 

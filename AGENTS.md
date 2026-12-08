@@ -11,11 +11,13 @@ crates/ofd-core/        # Pure core: bytes in → model/text/RGBA/verify out. No
   tests/render_fixtures.rs  # 96-DPI golden-image regression (30 fixtures)
 crates/ofd-pdf/         # Streaming searchable PDF export & PDF/JSON verification reports
 crates/ofd-trust/       # Persistent trust store + HTTPS-allowlisted NRCAC/ChinaTax sync
+crates/ofd-wasm/        # wasm-bindgen bindings for wasm32-unknown-unknown browser execution
 crates/ofd-cli/         # CLI: info / text / render / convert / verify / trust
 crates/ofd-quicklook/   # C-ABI static lib for macOS Quick Look (.appex)
 apps/desktop/           # Tauri v2 + React + TypeScript desktop app
+apps/web/               # Standalone zero-upload Vite + React + WASM viewer (GitHub Pages)
 docs/33190-2016-*.pdf   # GB/T 33190-2016 authoritative spec
-scripts/                # fetch-fonts.sh, build-quicklook.sh, generate-sbom.py, install-hooks.sh
+scripts/                # fetch-fonts.sh, build-wasm.sh, build-quicklook.sh, generate-sbom.py, install-hooks.sh
 ```
 
 ## Essential commands
@@ -26,6 +28,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 cargo test -p ofd-core --test render_fixtures --locked
 npm --prefix apps/desktop run lint && npm --prefix apps/desktop run test && npm --prefix apps/desktop run build
+scripts/build-wasm.sh && npm --prefix apps/web run lint && npm --prefix apps/web run build
 python3 scripts/generate-sbom.py --check    # regenerate without --check after Cargo.lock/package-lock changes
 scripts/fetch-fonts.sh                      # SIL OFL 1.1 Noto Serif/Sans SC (~40 MB, gitignored)
 ```

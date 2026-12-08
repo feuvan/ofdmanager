@@ -238,18 +238,17 @@ def collect_rust_components() -> tuple[
     )
 
 
-def collect_npm_components() -> tuple[
-    list[dict[str, Any]], dict[str, set[str]], str | None
-]:
-    """Collect desktop frontend npm components from apps/desktop/package-lock.json."""
-    lock_path = REPO_ROOT / "apps" / "desktop" / "package-lock.json"
+def collect_npm_components_from(
+    lock_path: Path, default_name: str
+) -> tuple[list[dict[str, Any]], dict[str, set[str]], str | None]:
+    """Collect npm components from a package-lock.json file."""
     if not lock_path.exists():
         return [], {}, None
 
     lock = json.loads(lock_path.read_text(encoding="utf-8"))
     packages = lock.get("packages", {})
     root_meta = packages.get("", {})
-    root_name = root_meta.get("name", "ofd-manager-desktop")
+    root_name = root_meta.get("name", default_name)
     root_version = root_meta.get("version", "0.0.0")
     root_ref = f"workspace:npm:{root_name}@{root_version}"
 
@@ -350,6 +349,35 @@ def collect_npm_components() -> tuple[
     return list(components_by_ref.values()), deps, root_ref
 
 
+def collect_npm_components() -> tuple[
+    list[dict[str, Any]], dict[str, set[str]], list[str]
+]:
+    """Collect frontend npm components across apps/desktop and apps/web."""
+    targets = [
+        (REPO_ROOT / "apps" / "desktop" / "package-lock.json", "ofd-manager-desktop"),
+        (REPO_ROOT / "apps" / "web" / "package-lock.json", "ofd-manager-web"),
+    ]
+    merged_comps: dict[str, dict[str, Any]] = {}
+    merged_deps: dict[str, set[str]] = {}
+    root_refs: list[str] = []
+
+    for lock_path, default_name in targets:
+        comps, deps, root_ref = collect_npm_components_from(lock_path, default_name)
+        if root_ref:
+            root_refs.append(root_ref)
+        for comp in comps:
+            ref = comp["bom-ref"]
+            existing = merged_comps.get(ref)
+            if existing is None:
+                merged_comps[ref] = comp
+            elif comp.get("scope") == "required":
+                existing["scope"] = "required"
+        for src, dsts in deps.items():
+            merged_deps.setdefault(src, set()).update(dsts)
+
+    return list(merged_comps.values()), merged_deps, sorted(root_refs)
+
+
 def collect_font_components() -> tuple[list[dict[str, Any]], list[str]]:
     """Parse pinned SIL OFL 1.1 fallback fonts from scripts/fetch-fonts.sh."""
     script_path = REPO_ROOT / "scripts" / "fetch-fonts.sh"
@@ -393,7 +421,7 @@ def collect_font_components() -> tuple[list[dict[str, Any]], list[str]]:
 def build_sbom() -> dict[str, Any]:
     """Assemble the complete deterministic CycloneDX 1.5 SBOM dictionary."""
     ws_version, rust_comps, rust_deps, rust_ws_refs = collect_rust_components()
-    npm_comps, npm_deps, npm_root_ref = collect_npm_components()
+    npm_comps, npm_deps, npm_root_refs = collect_npm_components()
     font_comps, font_refs = collect_font_components()
 
     root_ref = f"ofdmanager@{ws_version}"
@@ -403,9 +431,9 @@ def build_sbom() -> dict[str, Any]:
     for comp in rust_comps + npm_comps + font_comps:
         all_components[comp["bom-ref"]] = comp
 
-    merged_deps: dict[str, set[str]] = {root_ref: set(rust_ws_refs) | set(font_refs)}
-    if npm_root_ref:
-        merged_deps[root_ref].add(npm_root_ref)
+    merged_deps: dict[str, set[str]] = {
+        root_ref: set(rust_ws_refs) | set(font_refs) | set(npm_root_refs)
+    }
 
     for dep_map in (rust_deps, npm_deps):
         for src, dsts in dep_map.items():

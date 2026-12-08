@@ -20,6 +20,11 @@ apps/desktop/src-tauri/gen
 # not committed to git due to binary size)
 crates/ofd-core/assets/fonts/*
 
+# Generated WebAssembly bindings and copied public assets for apps/web
+apps/web/src/wasm/
+apps/web/public/fonts/
+apps/web/public/samples/
+
 # OS
 .DS_Store
 
