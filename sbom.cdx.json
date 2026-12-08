@@ -2,7 +2,7 @@
   "$schema": "http://cyclonedx.org/schema/bom-1.5.schema.json",
   "bomFormat": "CycloneDX",
   "specVersion": "1.5",
-  "serialNumber": "urn:uuid:9289a170-bfce-5c49-ac12-4d995b705dcf",
+  "serialNumber": "urn:uuid:edacf15c-887d-59e1-a803-e842f657a2e5",
   "version": 1,
   "metadata": {
     "tools": {
@@ -15,10 +15,10 @@
       ]
     },
     "component": {
-      "bom-ref": "ofdmanager@0.3.1",
+      "bom-ref": "ofdmanager@0.4.0",
       "type": "application",
       "name": "ofdmanager",
-      "version": "0.3.1",
+      "version": "0.4.0",
       "licenses": [
         {
           "license": {
@@ -24020,10 +24020,10 @@
       ]
     },
     {
-      "bom-ref": "workspace:cargo:ofd-cli@0.3.1",
+      "bom-ref": "workspace:cargo:ofd-cli@0.4.0",
       "type": "application",
       "name": "ofd-cli",
-      "version": "0.3.1",
+      "version": "0.4.0",
       "scope": "required",
       "group": "ofdmanager",
       "licenses": [
@@ -24035,10 +24035,10 @@
       ]
     },
     {
-      "bom-ref": "workspace:cargo:ofd-core@0.3.1",
+      "bom-ref": "workspace:cargo:ofd-core@0.4.0",
       "type": "library",
       "name": "ofd-core",
-      "version": "0.3.1",
+      "version": "0.4.0",
       "scope": "required",
       "group": "ofdmanager",
       "licenses": [
@@ -24051,10 +24051,10 @@
       "description": "Portable OFD (GB/T 33190-2016) parsing and rendering core. Bytes in, bitmap/model out."
     },
     {
-      "bom-ref": "workspace:cargo:ofd-desktop@0.3.1",
+      "bom-ref": "workspace:cargo:ofd-desktop@0.4.0",
       "type": "application",
       "name": "ofd-desktop",
-      "version": "0.3.1",
+      "version": "0.4.0",
       "scope": "required",
       "group": "ofdmanager",
       "licenses": [
@@ -24067,10 +24067,10 @@
       "description": "Cross-platform OFD Manager desktop application."
     },
     {
-      "bom-ref": "workspace:cargo:ofd-pdf@0.3.1",
+      "bom-ref": "workspace:cargo:ofd-pdf@0.4.0",
       "type": "library",
       "name": "ofd-pdf",
-      "version": "0.3.1",
+      "version": "0.4.0",
       "scope": "required",
       "group": "ofdmanager",
       "licenses": [
@@ -24083,10 +24083,10 @@
       "description": "Streaming searchable PDF and verification report generator for OFD documents."
     },
     {
-      "bom-ref": "workspace:cargo:ofd-quicklook@0.3.1",
+      "bom-ref": "workspace:cargo:ofd-quicklook@0.4.0",
       "type": "library",
       "name": "ofd-quicklook",
-      "version": "0.3.1",
+      "version": "0.4.0",
       "scope": "required",
       "group": "ofdmanager",
       "licenses": [
@@ -24099,11 +24099,11 @@
       "description": "Native macOS Quick Look renderer for OFD files: image-based preview PDF and thumbnail PNG behind a frozen C ABI."
     },
     {
-      "bom-ref": "workspace:npm:ofd-manager-desktop@0.3.1",
+      "bom-ref": "workspace:npm:ofd-manager-desktop@0.4.0",
       "type": "application",
       "group": "ofdmanager",
       "name": "ofd-manager-desktop",
-      "version": "0.3.1",
+      "version": "0.4.0",
       "scope": "required",
       "licenses": [
         {
@@ -24136,19 +24136,19 @@
       "dependsOn": []
     },
     {
-      "ref": "ofdmanager@0.3.1",
+      "ref": "ofdmanager@0.4.0",
       "dependsOn": [
         "asset:font:NotoSansSC-Bold.otf",
         "asset:font:NotoSansSC-Regular.otf",
         "asset:font:NotoSerifSC-Bold.otf",
         "asset:font:NotoSerifSC-Regular.otf",
         "asset:font:OFL-1.1.txt",
-        "workspace:cargo:ofd-cli@0.3.1",
-        "workspace:cargo:ofd-core@0.3.1",
-        "workspace:cargo:ofd-desktop@0.3.1",
-        "workspace:cargo:ofd-pdf@0.3.1",
-        "workspace:cargo:ofd-quicklook@0.3.1",
-        "workspace:npm:ofd-manager-desktop@0.3.1"
+        "workspace:cargo:ofd-cli@0.4.0",
+        "workspace:cargo:ofd-core@0.4.0",
+        "workspace:cargo:ofd-desktop@0.4.0",
+        "workspace:cargo:ofd-pdf@0.4.0",
+        "workspace:cargo:ofd-quicklook@0.4.0",
+        "workspace:npm:ofd-manager-desktop@0.4.0"
       ]
     },
     {
@@ -30103,19 +30103,19 @@
       "dependsOn": []
     },
     {
-      "ref": "workspace:cargo:ofd-cli@0.3.1",
+      "ref": "workspace:cargo:ofd-cli@0.4.0",
       "dependsOn": [
         "pkg:cargo/clap@4.6.7",
         "pkg:cargo/fontdb@0.24.0",
         "pkg:cargo/image@0.25.10",
         "pkg:cargo/serde@1.0.229",
         "pkg:cargo/serde_json@1.0.157",
-        "workspace:cargo:ofd-core@0.3.1",
-        "workspace:cargo:ofd-pdf@0.3.1"
+        "workspace:cargo:ofd-core@0.4.0",
+        "workspace:cargo:ofd-pdf@0.4.0"
       ]
     },
     {
-      "ref": "workspace:cargo:ofd-core@0.3.1",
+      "ref": "workspace:cargo:ofd-core@0.4.0",
       "dependsOn": [
         "pkg:cargo/base64@0.22.1",
         "pkg:cargo/der@0.7.10",
@@ -30139,7 +30139,7 @@
       ]
     },
     {
-      "ref": "workspace:cargo:ofd-desktop@0.3.1",
+      "ref": "workspace:cargo:ofd-desktop@0.4.0",
       "dependsOn": [
         "pkg:cargo/cc@1.4.0",
         "pkg:cargo/fontdb@0.24.0",
@@ -30152,12 +30152,12 @@
         "pkg:cargo/tauri-build@2.8.0",
         "pkg:cargo/tauri-plugin-dialog@2.9.0",
         "pkg:cargo/tauri@2.13.0",
-        "workspace:cargo:ofd-core@0.3.1",
-        "workspace:cargo:ofd-pdf@0.3.1"
+        "workspace:cargo:ofd-core@0.4.0",
+        "workspace:cargo:ofd-pdf@0.4.0"
       ]
     },
     {
-      "ref": "workspace:cargo:ofd-pdf@0.3.1",
+      "ref": "workspace:cargo:ofd-pdf@0.4.0",
       "dependsOn": [
         "pkg:cargo/flate2@1.1.9",
         "pkg:cargo/image@0.25.10",
@@ -30169,20 +30169,20 @@
         "pkg:cargo/sm3@0.4.2",
         "pkg:cargo/subsetter@0.2.6",
         "pkg:cargo/thiserror@1.0.69",
-        "workspace:cargo:ofd-core@0.3.1"
+        "workspace:cargo:ofd-core@0.4.0"
       ]
     },
     {
-      "ref": "workspace:cargo:ofd-quicklook@0.3.1",
+      "ref": "workspace:cargo:ofd-quicklook@0.4.0",
       "dependsOn": [
         "pkg:cargo/fontdb@0.24.0",
         "pkg:cargo/image@0.25.10",
         "pkg:cargo/printpdf@0.12.5",
-        "workspace:cargo:ofd-core@0.3.1"
+        "workspace:cargo:ofd-core@0.4.0"
       ]
     },
     {
-      "ref": "workspace:npm:ofd-manager-desktop@0.3.1",
+      "ref": "workspace:npm:ofd-manager-desktop@0.4.0",
       "dependsOn": [
         "pkg:npm/%40eslint/js@9.39.5",
         "pkg:npm/%40tailwindcss/vite@4.3.3",
