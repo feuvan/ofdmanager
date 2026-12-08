@@ -195,13 +195,9 @@ Hook 会检查暂存区空白，并按改动范围自动执行与 CI 一致的 R
 
 ## 路线图
 
-- 持续完善 Tauri v2 + React 桌面端易用性与票据管理工作流
-- 本地文件管理（浏览、最近使用、收藏与批量发票归档）
-- Android、iOS 原生应用与纯 WebAssembly Web 查看器
-- App Store（macOS + iOS）上架与 IAP（Pro 买断）
-
-详细的分阶段计划（易用性提升、IAP 方案、上架合规、市场定价）见
-[`docs/roadmap/README.md`](docs/roadmap/README.md)。
+- 持续完善 GB/T 33190 核心渲染与四层国密/RSA 验签引擎（开放内核，可审计）
+- 社区桌面端易用性打磨（最近文件、多标签页、完整多级证书链树、中英双语）
+- 商业化发行版（私有仓）：基于本开源内核构建 iOS / Mac App Store 发行版及报销/发票 Pro 工作流（多发票 A4 拼版、批量查重与财务汇总等）
 
 ## 参考标准
 
@@ -211,14 +207,28 @@ Hook 会检查暂存区空白，并按改动范围自动执行与 CI 一致的 R
 - **GB/T 32905 / GB/T 32918**：SM3 密码杂凑算法 / SM2 椭圆曲线公钥密码算法
 - **RFC 5280 / RFC 8017**：X.509 证书链与 CRL 吊销列表 / RSA PKCS#1 v1.5 验签
 
-## 字体与许可说明
+## 开源内核（Open Core）与许可证
+
+本仓库采用 **MIT OR Apache-2.0** 双重开源许可（可任选其一遵守），完整条款见
+[`LICENSE-MIT`](LICENSE-MIT) 与 [`LICENSE-APACHE`](LICENSE-APACHE)，
+第三方依赖、字体与证书归属见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
+
+- **本公开仓库（MIT OR Apache-2.0）**：核心引擎 `ofd-core`、`ofd-pdf`、`ofd-trust`、
+  `ofd-wasm`、`ofd-quicklook`、命令行工具 `ofd-cli`、社区版桌面端 `apps/desktop` 及
+  零上传 WebAssembly 网页版 `apps/web`。核心渲染与国密/RSA 验签逻辑坚持公开可审计。
+- **商业发行版（独立私有仓库）**：面向 iOS / Mac App Store 上架的原生封装、沙盒与
+  StoreKit 集成，以及面向企业/报销场景的 Pro 增值工作流，基于本公开仓库的开源内核构建。
+- **贡献说明**：除非另有书面声明，向本仓库提交的贡献（Contribution）将依据 Apache-2.0
+  第 5 条按同样条款以 **MIT OR Apache-2.0** 双重许可授权。
+- **品牌与商标**：上述开源许可仅授予源代码使用权限，不授予使用「OFD Manager」产品名称、
+  应用图标或官方品牌标识用于第三方商店重新上架或易混淆分发的权利。
+
+## 字体与测试文件说明
 
 内嵌字体的文档将直接使用其内嵌字形渲染。对于未内嵌字体的文档，渲染器优先使用
 本机已安装的声明字体，并以 **SIL OFL 1.1** 授权的开源 **Noto Serif SC /
 Noto Sans SC**（通过 `scripts/fetch-fonts.sh` 获取，零闭源微软字体）作为跨平台
 确定性后备字体，满足商业与 App Store 合规再分发要求。
-
-## 测试文件来源
 
 `fixtures/` 中的 OFD 测试文件及其来源链接、SHA-256 校验值和许可说明见
 [`fixtures/README.md`](fixtures/README.md)。

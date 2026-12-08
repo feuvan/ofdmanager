@@ -260,7 +260,7 @@ def collect_npm_components_from(
             "name": root_name,
             "version": root_version,
             "scope": "required",
-            "licenses": [{"license": {"id": "MIT"}}],
+            "licenses": [{"expression": "MIT OR Apache-2.0"}],
         }
     }
 
@@ -468,7 +468,7 @@ def build_sbom() -> dict[str, Any]:
                 "type": "application",
                 "name": "ofdmanager",
                 "version": ws_version,
-                "licenses": [{"license": {"id": "MIT"}}],
+                "licenses": [{"expression": "MIT OR Apache-2.0"}],
                 "externalReferences": [
                     {"type": "vcs", "url": "https://github.com/feuvan/ofdmanager"}
                 ],

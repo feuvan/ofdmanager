@@ -207,13 +207,9 @@ The hook checks staged whitespace and runs CI-equivalent Rust (`fmt`, `clippy`,
 
 ## Roadmap
 
-- Continue refining the desktop UX and invoice management workflows
-- Local file management (browse, recents, favorites, batch invoice archiving)
-- Android / iOS native apps and a pure-WebAssembly web viewer
-- App Store (macOS + iOS) distribution and in-app purchase (one-time Pro unlock)
-
-See [`docs/roadmap/README.md`](docs/roadmap/README.md) for the phased plan
-(usability, IAP, App Store compliance, market/pricing).
+- Continue refining the auditable GB/T 33190 rendering and 4-layer SM2/RSA verification engine
+- Community desktop polish (recent files, multi-tab workspace, full certificate chain tree, bilingual i18n)
+- Commercial editions (private repository): iOS / Mac App Store distribution and Pro invoice/reimbursement workflows built on top of this open-source core
 
 ## Standards
 
@@ -223,7 +219,27 @@ See [`docs/roadmap/README.md`](docs/roadmap/README.md) for the phased plan
 - **GB/T 32905 / GB/T 32918** — SM3 hash and SM2 elliptic-curve signature
 - **RFC 5280 / RFC 8017** — X.509 certificate chains, CRLs, and RSA PKCS#1 v1.5
 
-## A note on fonts
+## Open Core & Licensing
+
+This repository is dual-licensed under **MIT OR Apache-2.0**, at your option.
+See [`LICENSE-MIT`](LICENSE-MIT), [`LICENSE-APACHE`](LICENSE-APACHE), and
+[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) for full details.
+
+- **Public Open Core (`MIT OR Apache-2.0`)**: `ofd-core`, `ofd-pdf`, `ofd-trust`,
+  `ofd-wasm`, `ofd-quicklook`, `ofd-cli`, the community desktop app (`apps/desktop`),
+  and the zero-upload WebAssembly viewer (`apps/web`). Rendering and cryptographic
+  verification remain open and auditable.
+- **Commercial Editions (separate private repository)**: iOS / Mac App Store
+  native packaging, App Sandbox / StoreKit integration, and Pro reimbursement/archiving
+  workflows built on top of this open-source core.
+- **Contributions**: Unless you explicitly state otherwise, any contribution
+  intentionally submitted for inclusion in this repository shall be dual-licensed
+  under **MIT OR Apache-2.0**, without any additional terms or conditions.
+- **Trademarks**: These licenses apply to the source code only and do not grant
+  permission to use the "OFD Manager" name, app icons, or brand marks for
+  competing App Store or redistributed listings.
+
+## Fonts & fixtures
 
 Documents that embed their fonts render directly from their embedded outlines.
 For documents that only *name* a font (e.g. 宋体/SimSun), the renderer prefers
@@ -231,8 +247,6 @@ exact local OS fonts and falls back deterministically to **SIL OFL 1.1**-license
 **Noto Serif SC / Noto Sans SC** (fetched via `scripts/fetch-fonts.sh`, zero
 proprietary Windows fonts), making release bundles safe for commercial and App
 Store distribution.
-
-## Fixture provenance
 
 See [`fixtures/README.md`](fixtures/README.md) for sample OFD sources, SHA-256
 checksums, and licensing notes.

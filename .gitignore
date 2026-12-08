@@ -30,3 +30,4 @@ apps/web/public/samples/
 
 # Local QA and analysis artifacts
 /tmp/
+docs/roadmap/

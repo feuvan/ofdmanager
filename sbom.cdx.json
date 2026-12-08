@@ -21,9 +21,7 @@
       "version": "0.5.1",
       "licenses": [
         {
-          "license": {
-            "id": "MIT"
-          }
+          "expression": "MIT OR Apache-2.0"
         }
       ],
       "externalReferences": [
@@ -27960,9 +27958,7 @@
       "group": "ofdmanager",
       "licenses": [
         {
-          "license": {
-            "id": "MIT"
-          }
+          "expression": "MIT OR Apache-2.0"
         }
       ]
     },
@@ -27975,9 +27971,7 @@
       "group": "ofdmanager",
       "licenses": [
         {
-          "license": {
-            "id": "MIT"
-          }
+          "expression": "MIT OR Apache-2.0"
         }
       ],
       "description": "Portable OFD (GB/T 33190-2016) parsing and rendering core. Bytes in, bitmap/model out."
@@ -27991,9 +27985,7 @@
       "group": "ofdmanager",
       "licenses": [
         {
-          "license": {
-            "id": "MIT"
-          }
+          "expression": "MIT OR Apache-2.0"
         }
       ],
       "description": "Cross-platform OFD Manager desktop application."
@@ -28007,9 +27999,7 @@
       "group": "ofdmanager",
       "licenses": [
         {
-          "license": {
-            "id": "MIT"
-          }
+          "expression": "MIT OR Apache-2.0"
         }
       ],
       "description": "Streaming searchable PDF and verification report generator for OFD documents."
@@ -28023,9 +28013,7 @@
       "group": "ofdmanager",
       "licenses": [
         {
-          "license": {
-            "id": "MIT"
-          }
+          "expression": "MIT OR Apache-2.0"
         }
       ],
       "description": "Native macOS Quick Look renderer for OFD files: image-based preview PDF and thumbnail PNG behind a frozen C ABI."
@@ -28039,9 +28027,7 @@
       "group": "ofdmanager",
       "licenses": [
         {
-          "license": {
-            "id": "MIT"
-          }
+          "expression": "MIT OR Apache-2.0"
         }
       ],
       "description": "Persistent OFD trust store and official NRCAC/ChinaTax root CA, operating CA, and CRL synchronization."
@@ -28055,9 +28041,7 @@
       "group": "ofdmanager",
       "licenses": [
         {
-          "license": {
-            "id": "MIT"
-          }
+          "expression": "MIT OR Apache-2.0"
         }
       ],
       "description": "WebAssembly (wasm-bindgen) bindings for ofd-core and ofd-pdf — zero-upload browser OFD viewer, verifier, and PDF exporter."
@@ -28071,9 +28055,7 @@
       "scope": "required",
       "licenses": [
         {
-          "license": {
-            "id": "MIT"
-          }
+          "expression": "MIT OR Apache-2.0"
         }
       ]
     },
@@ -28086,9 +28068,7 @@
       "scope": "required",
       "licenses": [
         {
-          "license": {
-            "id": "MIT"
-          }
+          "expression": "MIT OR Apache-2.0"
         }
       ]
     }
