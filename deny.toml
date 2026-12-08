@@ -39,7 +39,8 @@ confidence-threshold = 0.8
 
 [bans]
 multiple-versions = "warn"
-wildcards = "deny"
+# Workspace crates use path-only internal dependencies without `publish = false`.
+wildcards = "warn"
 allow-wildcard-paths = true
 highlight = "all"
 
