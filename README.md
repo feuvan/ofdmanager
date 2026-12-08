@@ -1,28 +1,32 @@
 # OFD Manager
 
-一个跨平台的 **OFD** 文件查看与处理工具。OFD 即开放版式文档
-（GB/T 33190-2016），是中国用于增值税电子发票、电子票据、证书和政务
-文件等场景的固定版式文档格式。
+一个跨平台的 **OFD** 文档阅读、验签与转换工具。OFD 即开放版式文档
+（GB/T 33190-2016），是中国广泛用于电子发票、民航行程单、电子证照和政务
+公文的国家固定版式文档标准。
 
 [English](README_en.md)
 
-项目的核心思路是使用可移植的 Rust 实现可靠的 OFD **解析与渲染**，再将
-核心能力用于桌面端、移动端和 Web。目前 Rust 核心、命令行工具和 Tauri
-桌面查看器已经可以工作，并能够高保真渲染真实文档。
+项目以可移植的纯 Rust 核心实现高保真 OFD **解析、渲染、验签与 PDF 转换**，
+并在此基础上构建命令行工具、跨平台 Tauri v2 桌面应用（macOS / Windows /
+Linux）以及 macOS Quick Look 原生预览扩展。
 
-> 当前状态：**早期但可用**。渲染引擎已经覆盖真实发票、机票和证书等文档，
-> 并通过参考渲染结果进行验证。
+> 当前状态：**v0.5.0，可用于日常生产环境**。引擎已覆盖主流电子发票、民航
+> 行程单、电子证照与多版本政务公文，并通过 30 组黄金图像回归测试与真实
+> 国密/RSA 签名样本验证。
 
 ## 项目组成
 
-本仓库包含以下三个主要部分：
-
-- **Rust core 库**（`crates/ofd-core`）：负责解析 OFD 容器并将页面渲染为
-  位图，保持与 UI 和文件系统解耦，以便跨平台复用。
-- **CLI 实现**（`crates/ofd-cli`）：提供 `render` 和 `verify` 命令，用于
-  渲染页面和校验签名文件摘要完整性。
-- **桌面 app**（`apps/desktop`）：基于 Tauri v2、React 和 TypeScript 的
-  跨平台桌面应用，支持缩略图、目录、元数据、签名校验和图像型 PDF 导出。
+- **`crates/ofd-core`**：纯 Rust 核心库（字节输入 → 模型 / 文本 / RGBA 位图
+  / 验签报告输出），无文件系统、网络或 UI 依赖，内置只读国家根证书数据，
+  保持 `wasm32` 可移植边界。
+- **`crates/ofd-pdf`**：流式可检索 PDF 导出引擎（含不可见 CJK 文本层）与
+  矢量 PDF / JSON 验签审计报告生成器。
+- **`crates/ofd-trust`**：防篡改持久化信任库与官方 HTTPS 同步引擎（支持国家
+  电子认证根证书、运营 CA、注销列表 CRL 自动与手工同步）。
+- **`crates/ofd-cli`**：全功能命令行工具，支持 `info`、`text`、`render`、
+  `convert`、`verify` 与 `trust sync/list`。
+- **`crates/ofd-quicklook`**：为 macOS Quick Look 扩展提供 C ABI 的渲染静态库。
+- **`apps/desktop`**：基于 Tauri v2、React 与 TypeScript 的跨平台桌面应用。
 
 ## macOS 首页截图
 
@@ -30,45 +34,75 @@
 
 ## 已实现功能
 
-- **页面渲染**：支持文本（包括嵌入字体）、矢量路径、位图、图层、模板、
-  裁剪和透明度。
-- **字体处理**：优先使用文档内嵌字体，支持 TrueType、OpenType/CFF 以及
-  bare-CFF；未嵌入字体时使用确定性的 CJK 后备字体，并支持 OFD 按字形的
-  显式定位和竖排文本。
-- **电子签章**（GB/T 38540）：支持渲染位图印章和矢量印章（嵌入式 OFD
-  印章），并解析 SES 结构。
-- **JBIG2 图像**：支持发票二维码和黑白扫描图像。
-- **签名校验**：解析数字签名，并校验文件摘要完整性（SM3/SHA-256/MD5），
-  检测受保护文件是否被篡改。
-- **导出**：支持按任意 DPI 将页面渲染为 PNG，桌面端支持将 OFD 页面导出
-  为图像型 PDF。
-- **桌面查看器**：支持文件打开、缩略图、目录导航、缩放、元数据、签名
-  校验、拖放和深色模式。
-- **Quick Look（macOS）**：在 Finder 中选中 `.ofd` 文件按空格即可原生预览，
-  并显示 Finder 缩略图；两个 Quick Look 扩展随桌面应用一起打包（扩展需要
-  macOS 12+）。
+- **GB/T 33190-2016 完整渲染与版式支持**：
+  - 文本（含竖排、按字形显式 `DeltaX`/`DeltaY` 定位、`CGTransform` 映射）、
+    矢量路径（含弧线与贝塞尔）、渐变（线性/径向）、底纹（`Pattern`）、
+    复合对象（`CompositeObject`）、路径与文字裁剪（`Clip`）、图层与对象级
+    透明度、`ImageMask`/边框、`moxcms` ICC 色彩管理、TIFF / JBIG2 / JPEG /
+    PNG / BMP 图像及 GB18030 XML 解码。
+  - 支持多文档（`DocBody`）与历史版本（`Versions`）切换、扩展与自定义标引
+    （`Extensions` / `CustomTags`）、附件查看与保存、页面交互动作（`Goto` /
+    `URI` / `GotoA`）、打印模式（遵循 `Print="false"`）与阅读器首选项/权限展示。
+- **高保真跨平台字体引擎**：
+  - 基于 Google Fonts 维护的 `skrifa` + `fontdb`，严格优先使用文档内嵌字体
+    （TTF / OTF / CFF / bare-CFF）。
+  - 未内嵌字体时优先匹配本机声明字体，并使用可合法再分发的 **SIL OFL 1.1
+    Noto Serif SC / Noto Sans SC** 作为确定性后备；支持按字符回退、`.ttc`
+    字体集合按文件去重，以及跨平台替代字体的 `DeltaX` 槽宽水平适配（消除
+    Windows 宋体半宽 ASCII 在非 Windows 替代字体下的字形重叠）。
+- **四层电子签章验签与内置国家信任库**：
+  - **电子签章渲染**（GB/T 38540 / GM/T 0031）：支持位图印章、嵌套矢量 OFD
+    印章与跨页骑缝章裁剪。
+  - **四层密码学验签**：受保护文件摘要校验（SM3 / SHA-256 / SHA-1 / MD5）+
+    未覆盖文件审计、`Signature.xml` 绑定校验（含 GB/T 33190 §18.2.1 预杂凑
+    CMS `SM3(SM3(Signature.xml))`）、国密 `SM2-with-SM3` 与纯 Rust
+    `RSASSA-PKCS1-v1_5` 验签、SESeal 制章人验签与防视觉伪造检测。
+  - **内置防篡改国家根证书 + 官方同步 + CRL 吊销拦截**：将 7 张国家电子认证
+    根证书（NRCAC SM2/RSA）、国税电子发票 CA（`taxca.p7b`）及 6 张级联国家
+    根的西部 CA / 航信 SM2 子 CA 编译进只读 `.rodata`，抵御本地文件系统 Hook
+    替换；支持每 24 小时自动同步与分项手工同步（根证书 / 应用证书 / 注销列表
+    CRL），所有同步入库与落盘重载均做多跳根链密码学验签与 SHA-256 校验。
+- **PDF 导出、文本检索与桌面端体验**：
+  - 支持流式**可检索 PDF**（可复制/搜索中文）、图像型 PDF 与高 DPI PNG 导出、
+    多文档批量转换队列（支持页码范围、冲突策略与取消）、PDF/JSON 验签报告导出。
+  - 桌面端内置透明文本选择层、跨页全文检索高亮、缩略图、目录大纲、原生打印、
+    信任库管理弹窗、文件拖放与深色模式。
+- **macOS Quick Look 原生预览**：在 Finder 中选中 `.ofd` 按空格即可预览多页
+  内容并显示缩略图（macOS 12+）。
+- **供应链安全**：CI 强制执行 `cargo-deny`（零已知 CVE、零未维护依赖）与
+  确定性 CycloneDX 1.5 SBOM（`sbom.cdx.json`）校验，每次发布均附带
+  `SHA256SUMS.txt` 与 SBOM 清单。
 
-当前已知缺口包括完整的签名真实性校验（SM2 和证书链）、CCITT/G4 图像，
-以及少量高级批注混合模式。
+当前已知少量边角缺口：CCITT/G4 压缩图像、`GouraudShd`/`LaGouraudShd` 网格
+渐变以及极少数非标准混合模式。
 
 ## 快速开始
 
-要求：较新的 Rust 工具链。
+要求：较新的 Rust 工具链（构建桌面端另需 Node.js 20+）。
 
 ```bash
-# 将 OFD 的第一页渲染为 300 DPI PNG
-cargo run -p ofd-cli -- render invoice.ofd out.png --dpi 300
+# 查看文档元数据、字体解析、版本、附件与告警
+cargo run -p ofd-cli -- info invoice.ofd [--json]
 
-# 渲染指定页面，或裁剪区域（单位：像素）
-cargo run -p ofd-cli -- render doc.ofd p2.png --dpi 300 --page 1
-cargo run -p ofd-cli -- render doc.ofd crop.png --dpi 300 --region 0,0,800,400
+# 提取阅读顺序文本（可选逐行坐标 JSON）
+cargo run -p ofd-cli -- text invoice.ofd [--page 0] [--json]
 
-# 校验签名文档的完整性
-cargo run -p ofd-cli -- verify invoice.ofd
+# 将指定页面渲染为 300 DPI PNG（支持裁剪区域与打印模式）
+cargo run -p ofd-cli -- render invoice.ofd out.png --dpi 300 [--page 0] [--region 0,0,800,400] [--for-print]
+
+# 转换为可检索 PDF（支持页码范围与图像型 PDF）
+cargo run -p ofd-cli -- convert invoice.ofd out.pdf --dpi 300 [--pages 1-3] [--image-only]
+
+# 同步官方国家根证书、应用 CA 与注销列表 CRL（可按类别单独同步）
+cargo run -p ofd-cli -- trust sync [--roots] [--app-cas] [--crls]
+cargo run -p ofd-cli -- trust list
+
+# 校验签名完整性、SM2/RSA 真实性、证书链与 CRL 吊销状态（可导出 PDF 验签报告）
+cargo run -p ofd-cli -- verify invoice.ofd [--ca custom.p7b] [--crl extra.crl] [--report audit.pdf] [--json]
 ```
 
-对于未嵌入字体的文档，可以获取项目提供的后备字体，以获得跨平台一致的
-中文渲染效果。字体约 47 MB，不会提交到 Git：
+获取可自由再分发的确定性 **SIL OFL 1.1** 中文字体（Noto Serif SC / Noto Sans SC，
+约 40 MB，不提交至 Git）：
 
 ```bash
 scripts/fetch-fonts.sh
@@ -91,8 +125,8 @@ scripts/fetch-fonts.sh
 | 验证 | Finder 中选中 `.ofd` 按空格；或 `qlmanage -p invoice.ofd`、`qlmanage -x -t -s 512 -o out invoice.ofd` |
 
 macOS 27.2 起系统自带 OFD Quick Look 扩展（`com.apple.OFDPreview`）。若系统扩展
-和应用扩展同时启用，由系统决定使用哪一个；可以在「系统设置 > 通用 > 登录项与
-扩展」中调整，也可以用 `pluginkit` 选择：
+和应用扩展同时启用，可以在「系统设置 > 通用 > 登录项与扩展」中调整，也可以用
+`pluginkit` 选择：
 
 ```bash
 # 优先使用本应用的预览扩展；恢复系统扩展：pluginkit -e default -i com.apple.OFDPreview
@@ -106,48 +140,41 @@ pluginkit -e ignore -i com.apple.OFDPreview
 
 ```text
 crates/
-  ofd-core/       可移植的渲染核心（解析 → 模型 → 位图），不负责 I/O 或 UI。
-  ofd-cli/        命令行入口，支持 render 和 verify。
-  ofd-quicklook/  macOS Quick Look 扩展使用的 C ABI 渲染静态库（复用 ofd-core）。
-apps/desktop/     基于 Tauri v2、React 和 TypeScript 的桌面查看器。
+  ofd-core/       纯 Rust 核心（解析 → 模型 → 文本 → 位图 → 验签），内置只读国家根证书。
+  ofd-pdf/        流式可检索 PDF 导出与 PDF/JSON 验签审计报告。
+  ofd-trust/      防篡改本地信任库与官方 HTTPS 证书/CRL 同步引擎。
+  ofd-cli/        命令行工具（info / text / render / convert / verify / trust）。
+  ofd-quicklook/  macOS Quick Look 扩展使用的 C ABI 渲染静态库。
+apps/desktop/     基于 Tauri v2、React 和 TypeScript 的跨平台桌面应用。
   macos/quicklook/  macOS Quick Look 预览 / 缩略图扩展（Swift + .appex）。
-fixtures/         OFD 示例文件及回归测试用参考页面图像。
-docs/             GB/T 33190 标准及相关资料。
-scripts/          辅助脚本，例如 fetch-fonts.sh、build-quicklook.sh 和 install-hooks.sh。
+fixtures/         OFD 测试样本与 96 DPI 黄金图像回归基准。
+docs/             GB/T 33190 标准及相关架构文档。
+scripts/          fetch-fonts.sh、build-quicklook.sh、generate-sbom.py、install-hooks.sh。
 ```
-
-核心库保持纯函数式边界：输入字节，输出模型或图像，不自行访问文件系统，
-也不创建线程。这样可以在未来编译为 WebAssembly，用于浏览器查看器，也可
-复用于原生桌面和移动端应用。
 
 ## 构建与测试
 
 ```bash
 cargo build --workspace
-cargo test --workspace
+cargo test --workspace --locked
 ```
 
-测试套件包含**黄金图像回归测试**：每个示例文件都会被渲染，并将存在参考
-图像的页面进行感知比较，以检测布局、颜色和字体方面的回归。
+测试套件包含 **30 组黄金图像回归测试**，自动检测布局、颜色与字体渲染回归。
 
-桌面端前端检查：
+桌面端前端与 SBOM 检查：
 
 ```bash
-npm --prefix apps/desktop install
+npm --prefix apps/desktop ci
 npm --prefix apps/desktop run lint
 npm --prefix apps/desktop run test
 npm --prefix apps/desktop run build
+python3 scripts/generate-sbom.py --check
 ```
 
-macOS Quick Look 扩展可以单独构建并自检（其他平台会跳过）：
+macOS Quick Look 扩展自检与完整桌面端打包：
 
 ```bash
 scripts/build-quicklook.sh --check
-```
-
-完整打包应用时会自动构建扩展并嵌入 `Contents/PlugIns`：
-
-```bash
 cd apps/desktop && npx tauri build --bundles app
 ```
 
@@ -159,28 +186,33 @@ cd apps/desktop && npx tauri build --bundles app
 scripts/install-hooks.sh
 ```
 
-Hook 会先检查暂存区空白问题；Rust 或桌面端文件发生变化时，分别执行与 CI 一致的格式化、Clippy、测试，以及前端 lint、测试和构建检查。
+Hook 会检查暂存区空白，并按改动范围自动执行与 CI 一致的 Rust 格式化、Clippy、
+全量测试、前端 lint/test/build 以及 CycloneDX SBOM 新鲜度检查。
 
 ## 路线图
 
-- 持续完善 Tauri v2 + React 桌面应用
-- 完善 OFD 到 PDF 的导出能力
-- Android、iOS 和纯 WebAssembly Web 查看器
-- 完整的签名真实性校验（SM2 签名和证书验证）
-- 本地文件管理（浏览、最近使用、收藏）
+- 持续完善 Tauri v2 + React 桌面端易用性与票据管理工作流
+- 本地文件管理（浏览、最近使用、收藏与批量发票归档）
+- Android、iOS 原生应用与纯 WebAssembly Web 查看器
+- App Store（macOS + iOS）上架与 IAP（Pro 买断）
 
-## 标准
+详细的分阶段计划（易用性提升、IAP 方案、上架合规、市场定价）见
+[`docs/roadmap/README.md`](docs/roadmap/README.md)。
 
-- **GB/T 33190-2016**：OFD 文档格式，解析和渲染目标
-- **GB/T 38540 / GM/T 0031**：电子签章（SES）结构
-- **GB/T 32905**：SM3 哈希算法，用于签名摘要校验
+## 参考标准
 
-## 字体说明
+- **GB/T 33190-2016**：电子文件存储与交换格式 版式文档（OFD）
+- **GB/T 38540-2020 / GM/T 0031**：安全电子签章密码技术规范（SES）
+- **GM/T 0010 / RFC 5652**：SM2 密码算法加密签名消息语法规范（CMS）
+- **GB/T 32905 / GB/T 32918**：SM3 密码杂凑算法 / SM2 椭圆曲线公钥密码算法
+- **RFC 5280 / RFC 8017**：X.509 证书链与 CRL 吊销列表 / RSA PKCS#1 v1.5 验签
 
-内嵌字体的文档可以获得稳定的渲染结果。对于只声明字体名称、但未嵌入字体
-的文档（例如宋体或 SimSun），渲染结果取决于系统中可用的字体。通过脚本
-获取的后备字体集合（Windows 常用 CJK 字体）可以提供确定性的跨平台输出，
-但这些字体不会被重新分发到本仓库中。
+## 字体与许可说明
+
+内嵌字体的文档将直接使用其内嵌字形渲染。对于未内嵌字体的文档，渲染器优先使用
+本机已安装的声明字体，并以 **SIL OFL 1.1** 授权的开源 **Noto Serif SC /
+Noto Sans SC**（通过 `scripts/fetch-fonts.sh` 获取，零闭源微软字体）作为跨平台
+确定性后备字体，满足商业与 App Store 合规再分发要求。
 
 ## 测试文件来源
 

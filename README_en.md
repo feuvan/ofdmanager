@@ -1,33 +1,35 @@
 # OFD Manager
 
-A cross-platform viewer and toolkit for **OFD** files — *Open Fixed-layout
-Document* (GB/T 33190-2016), China's national fixed-layout document format used
-for VAT e-invoices, e-tickets, certificates, and official documents.
+A cross-platform viewer, verifier, and converter for **OFD** files — *Open
+Fixed-layout Document* (GB/T 33190-2016), China's national fixed-layout document
+standard used for VAT e-invoices, airline e-tickets, certificates, and official
+government documents.
 
 [中文](README.md)
 
-The core idea: implement the hard part — faithful OFD **parsing and rendering** —
-once in portable Rust, then ship it everywhere (desktop, mobile, web). Today the
-Rust core library, command-line tool, and Tauri desktop app are working and
-render real-world documents with high fidelity.
+The core architecture implements faithful OFD **parsing, rendering, cryptographic
+verification, and PDF conversion** once in portable Rust, powering a full-featured
+CLI, a cross-platform Tauri v2 desktop app (macOS / Windows / Linux), and native
+macOS Quick Look extensions.
 
-> Status: **early but functional.** The rendering engine handles real invoices,
-> air tickets, and certificates faithfully (validated against reference renders).
-> The desktop app supports opening, rendering, navigating, verifying, and
-> exporting OFD documents.
+> Status: **v0.5.0 — production-ready for daily use.** Validated against real-world
+> VAT e-invoices, airline itineraries, certificates, multi-version official
+> documents, 30 golden-image regression renders, and real SM2/RSA signatures.
 
 ## Components
 
-This repository contains three main parts:
-
-- **Rust core library** (`crates/ofd-core`): parses OFD containers and renders
-  pages to bitmaps. It is designed to remain portable and independent of UI or
-  filesystem concerns.
-- **CLI implementation** (`crates/ofd-cli`): provides `render` and `verify`
-  commands for rendering pages and checking signature file-digest integrity.
-- **Desktop app** (`apps/desktop`): a cross-platform Tauri v2 application built
-  with React and TypeScript, with thumbnails, outlines, metadata, signature
-  verification, and image-based PDF export.
+- **`crates/ofd-core`**: Pure Rust core (bytes in → document model / text / RGBA
+  bitmap / verification report out). No filesystem, network, threads, or UI; embeds
+  read-only national root CAs in `.rodata` while keeping a `wasm32`-ready boundary.
+- **`crates/ofd-pdf`**: Streaming searchable PDF exporter (invisible selectable CJK
+  text layer) and vector PDF / JSON verification report generator.
+- **`crates/ofd-trust`**: Tamper-resistant persistent trust store and official
+  HTTPS sync engine for NRCAC roots, operating CAs, and CRLs.
+- **`crates/ofd-cli`**: Command-line toolkit (`info`, `text`, `render`, `convert`,
+  `verify`, `trust sync/list`).
+- **`crates/ofd-quicklook`**: C-ABI static library backing the macOS Quick Look
+  extensions.
+- **`apps/desktop`**: Cross-platform Tauri v2 + React + TypeScript desktop app.
 
 ## macOS preview
 
@@ -35,43 +37,80 @@ This repository contains three main parts:
 
 ## What works
 
-- **Rendering** of pages to images: text (with embedded fonts), vector paths,
-  raster images, layers, templates, clipping, transparency.
-- **Fonts**: uses the document's embedded fonts (TrueType, OpenType/CFF, and even
-  bare-CFF); substitutes deterministic CJK fonts when a font isn't embedded, so
-  output is consistent across machines. Correct CJK layout via OFD's explicit
-  per-glyph positioning, including **vertical text**.
-- **Electronic seals** (电子签章, GB/T 38540): renders both raster seals and vector
-  seals (an embedded OFD stamp), decoded from the SES structure.
-- **JBIG2 images**: invoice QR codes and scanned bilevel images.
-- **Signatures**: models digital signatures and verifies **file-digest integrity**
-  (SM3/SHA-256/MD5) — detects whether any protected file was tampered with.
-- **Export**: render any page to PNG at any DPI.
-- **macOS Quick Look**: native Finder spacebar preview and Finder thumbnails for
-  `.ofd` files, shipped as two Quick Look extensions inside the desktop app
-  (extensions require macOS 12+).
+- **Full GB/T 33190-2016 parsing & rendering**:
+  - Text (vertical layout, per-glyph `DeltaX`/`DeltaY`, `CGTransform` ligatures),
+    vector paths (arcs & cubics), axial/radial gradients, tiling patterns,
+    `CompositeObject`, path & text clips, layer/object alpha, `ImageMask`/borders,
+    `moxcms` ICC color management, TIFF / JBIG2 / JPEG / PNG / BMP images, and
+    GB18030 XML decoding.
+  - Multi-document (`DocBody`) & historical `Versions` switching, `Extensions` &
+    `CustomTags`, attachment viewer/export, interactive `CT_Action` links (`Goto` /
+    `URI` / `GotoA`), print mode (`Print="false"` filtering), and `VPreferences` /
+    `Permissions` inspection.
+- **High-fidelity cross-platform font engine**:
+  - Powered by Google Fonts' `skrifa` + `fontdb`; always prefers embedded document
+    fonts (TrueType, OpenType/CFF, and bare-CFF).
+  - Resolves exact local OS fonts first and falls back deterministically to
+    redistributable **SIL OFL 1.1 Noto Serif SC / Noto Sans SC**, with per-character
+    coverage fallback, `.ttc` collection file deduplication, and Acrobat/PDFium-style
+    horizontal `DeltaX` slot fitting for over-wide substituted glyphs.
+- **4-layer signature & seal verification + built-in national trust store**:
+  - **Electronic seals** (GB/T 38540 / GM/T 0031): renders raster seals, recursive
+    embedded OFD vector seals, and cross-page straddle-seal (`骑缝章`) clips.
+  - **4-layer verification**: protected-file digests (`SM3`/`SHA-256`/`SHA-1`/`MD5`)
+    + uncovered-file audit, `Signature.xml` binding (including GB/T 33190 §18.2.1
+    pre-hashed CMS `SM3(SM3(Signature.xml))`), `SM2-with-SM3` & pure-Rust
+    `RSASSA-PKCS1-v1_5` cryptographic checks, and SESeal maker + `certList` +
+    visual seal spoofing verification.
+  - **Tamper-resistant built-in CAs + official sync + CRL revocation**: compiles
+    7 official NRCAC national root CAs (SM2/RSA), the China Tax CA bundle
+    (`taxca.p7b`), and 6 NRCAC-chained CWCA/AISINO SM2 sub-CAs into read-only
+    `.rodata` (immune to local FS-hook substitution). Auto-syncs (24h) and manually
+    syncs Roots / Operating CAs (`yyCAzs`) / CRLs (`zszxlb`) over allowlisted HTTPS
+    with multi-hop root-chain cryptographic verification both on download and reload.
+- **PDF export, search & desktop workflow**:
+  - Streaming **searchable PDF** (copyable/searchable CJK text), image-only PDF &
+    PNG export, batch conversion queue (page ranges, conflict policies, cancel), and
+    audit-ready PDF/JSON verification reports.
+  - Transparent text-selection overlay, cross-page full-text search highlighting,
+    thumbnails, outline navigation, native printing, Trust Store management UI,
+    drag-and-drop, and dark mode.
+- **macOS Quick Look**: native Finder spacebar multi-page preview and thumbnails
+  bundled inside the desktop app (macOS 12+).
+- **Supply-chain security**: CI enforces `cargo-deny` (zero known CVEs, zero
+  unmaintained crates) and deterministic CycloneDX 1.5 SBOM (`sbom.cdx.json`)
+  verification; every release ships `SHA256SUMS.txt` and a CycloneDX SBOM.
 
-Known gaps: full cryptographic signature *authenticity* (SM2 + certificate chain),
-CCITT/G4 images, and a few advanced annotation blend modes are not implemented yet.
+Remaining minor gaps: CCITT/G4 compressed images, `GouraudShd`/`LaGouraudShd` mesh
+shadings, and a few rare non-standard blend modes.
 
 ## Quick start
 
-Requirements: a recent Rust toolchain.
+Requirements: a recent Rust toolchain (plus Node.js 20+ for the desktop frontend).
 
 ```bash
-# Render the first page of an OFD to a 300-DPI PNG
-cargo run -p ofd-cli -- render invoice.ofd out.png --dpi 300
+# Inspect metadata, font resolution, versions, attachments, and warnings
+cargo run -p ofd-cli -- info invoice.ofd [--json]
 
-# Render a specific page, or crop a region (pixels) for a close look
-cargo run -p ofd-cli -- render doc.ofd p2.png --dpi 300 --page 1
-cargo run -p ofd-cli -- render doc.ofd crop.png --dpi 300 --region 0,0,800,400
+# Extract reading-order text (optionally with mm bounding boxes)
+cargo run -p ofd-cli -- text invoice.ofd [--page 0] [--json]
 
-# Check a signed document's integrity (are the protected files unmodified?)
-cargo run -p ofd-cli -- verify invoice.ofd
+# Render a page to 300-DPI PNG (supports region crop and print mode)
+cargo run -p ofd-cli -- render invoice.ofd out.png --dpi 300 [--page 0] [--region 0,0,800,400] [--for-print]
+
+# Convert to a searchable (or image-only) PDF
+cargo run -p ofd-cli -- convert invoice.ofd out.pdf --dpi 300 [--pages 1-3] [--image-only]
+
+# Sync official NRCAC/ChinaTax roots, operating CAs, and CRLs
+cargo run -p ofd-cli -- trust sync [--roots] [--app-cas] [--crls]
+cargo run -p ofd-cli -- trust list
+
+# Verify digests, SM2/RSA signatures, CA trust chain, and CRL revocation
+cargo run -p ofd-cli -- verify invoice.ofd [--ca custom.p7b] [--crl extra.crl] [--report audit.pdf] [--json]
 ```
 
-For pixel-consistent CJK rendering of documents that don't embed their fonts,
-fetch the bundled fallback fonts once (optional; ~47 MB, not committed):
+Fetch the redistributable **SIL OFL 1.1** deterministic CJK fallback fonts
+(Noto Serif SC / Noto Sans SC, ~40 MB, gitignored):
 
 ```bash
 scripts/fetch-fonts.sh
@@ -94,59 +133,59 @@ The desktop app bundles two macOS Quick Look extensions (`.appex`):
 | Verify | Select an `.ofd` in Finder and press Space; or use `qlmanage -p invoice.ofd` / `qlmanage -x -t -s 512 -o out invoice.ofd` |
 
 macOS 27.2+ ships its own OFD Quick Look extension (`com.apple.OFDPreview`). When
-both the system and the app extension are enabled, the system picks one; adjust it in
-**System Settings > General > Login Items & Extensions**, or with `pluginkit`:
+both are enabled, configure priority in **System Settings > General > Login Items
+& Extensions**, or via `pluginkit`:
 
 ```bash
-# Prefer the OFD Manager preview extension; restore the system one with
+# Prefer the OFD Manager preview extension; restore system default with
 # pluginkit -e default -i com.apple.OFDPreview
 pluginkit -e use -i com.ofdmanager.desktop.quicklook.preview
 pluginkit -e ignore -i com.apple.OFDPreview
 ```
 
-See [`docs/quicklook.md`](docs/quicklook.md) for the architecture, build and
+See [`docs/quicklook.md`](docs/quicklook.md) for architecture, build, and
 verification steps.
 
 ## Project layout
 
 ```text
 crates/
-  ofd-core/       Portable rendering core (parse → model → bitmap). No I/O or UI.
-  ofd-cli/        Command-line front-end: render, verify.
+  ofd-core/       Pure Rust core (parse → model → text → bitmap → verify) + built-in roots.
+  ofd-pdf/        Streaming searchable PDF exporter & PDF/JSON verification reports.
+  ofd-trust/      Tamper-resistant trust store & official HTTPS CA/CRL sync engine.
+  ofd-cli/        Command-line front-end: info, text, render, convert, verify, trust.
   ofd-quicklook/  C-ABI static library backing the macOS Quick Look extensions.
-apps/desktop/     Tauri v2 + React + TypeScript desktop viewer.
+apps/desktop/     Tauri v2 + React + TypeScript desktop app.
   macos/quicklook/  macOS Quick Look preview/thumbnail extensions (Swift + .appex).
-fixtures/         Sample OFD files and reference page images for regression tests.
-docs/             The GB/T 33190 standard and related documents.
-scripts/          Helper scripts (e.g. fetch-fonts.sh, build-quicklook.sh, install-hooks.sh).
+fixtures/         Sample OFD files and 96-DPI golden reference renders.
+docs/             GB/T 33190 standard and architecture documentation.
+scripts/          fetch-fonts.sh, build-quicklook.sh, generate-sbom.py, install-hooks.sh.
 ```
-
-The core is intentionally pure (bytes in, image out, no filesystem or threads of
-its own) so the same code can later compile to WebAssembly for an in-browser
-viewer and link into native desktop/mobile apps.
 
 ## Building and testing
 
 ```bash
 cargo build --workspace
-cargo test  --workspace
+cargo test --workspace --locked
 ```
 
-The test suite includes a **golden-image regression**: every sample renders, and
-pages with a reference image are compared perceptually to catch layout, color, or
-font regressions.
+The test suite includes **30 golden-image regression checks** to catch layout,
+color, or font regressions automatically.
 
-The macOS Quick Look extensions can be built and self-checked on their own
-(other platforms skip the script):
+Desktop frontend & SBOM verification:
+
+```bash
+npm --prefix apps/desktop ci
+npm --prefix apps/desktop run lint
+npm --prefix apps/desktop run test
+npm --prefix apps/desktop run build
+python3 scripts/generate-sbom.py --check
+```
+
+macOS Quick Look self-check and full desktop bundle:
 
 ```bash
 scripts/build-quicklook.sh --check
-```
-
-A full app build runs the extension build automatically and embeds the appexes in
-`Contents/PlugIns`:
-
-```bash
 cd apps/desktop && npx tauri build --bundles app
 ```
 
@@ -158,26 +197,37 @@ Enable the shared pre-commit hook once per clone:
 scripts/install-hooks.sh
 ```
 
-The hook checks staged whitespace, then runs the CI-equivalent Rust checks for Rust changes and the desktop lint, test, and build checks for frontend changes.
+The hook checks staged whitespace and runs CI-equivalent Rust (`fmt`, `clippy`,
+`test`), frontend (`lint`, `test`, `build`), and CycloneDX SBOM freshness checks.
 
 ## Roadmap
 
-- Continue improving the desktop app (Tauri v2 + React)
-- Improve OFD → PDF export
-- Android / iOS apps and a pure-WebAssembly web viewer
-- Full signature authenticity (SM2 signature + certificate validation)
-- Local file management (browse, recents, favorites)
+- Continue refining the desktop UX and invoice management workflows
+- Local file management (browse, recents, favorites, batch invoice archiving)
+- Android / iOS native apps and a pure-WebAssembly web viewer
+- App Store (macOS + iOS) distribution and in-app purchase (one-time Pro unlock)
+
+See [`docs/roadmap/README.md`](docs/roadmap/README.md) for the phased plan
+(usability, IAP, App Store compliance, market/pricing).
 
 ## Standards
 
-- **GB/T 33190-2016** — OFD document format (parsing & rendering target)
-- **GB/T 38540 / GM/T 0031** — electronic seal (SES) structure
-- **GB/T 32905** — SM3 hash (signature digest verification)
+- **GB/T 33190-2016** — OFD fixed-layout document format
+- **GB/T 38540-2020 / GM/T 0031** — Electronic seal (SES) specification
+- **GM/T 0010 / RFC 5652** — SM2 / CMS SignedData syntax
+- **GB/T 32905 / GB/T 32918** — SM3 hash and SM2 elliptic-curve signature
+- **RFC 5280 / RFC 8017** — X.509 certificate chains, CRLs, and RSA PKCS#1 v1.5
 
 ## A note on fonts
 
-Documents that embed their fonts render exactly. For documents that only *name* a
-font (e.g. 宋体/SimSun) without embedding it, the result depends on available
-fonts; the bundled fallback set (Windows core CJK fonts, fetched via the script)
-gives deterministic, cross-platform output. Those fonts are not redistributed in
-this repository.
+Documents that embed their fonts render directly from their embedded outlines.
+For documents that only *name* a font (e.g. 宋体/SimSun), the renderer prefers
+exact local OS fonts and falls back deterministically to **SIL OFL 1.1**-licensed
+**Noto Serif SC / Noto Sans SC** (fetched via `scripts/fetch-fonts.sh`, zero
+proprietary Windows fonts), making release bundles safe for commercial and App
+Store distribution.
+
+## Fixture provenance
+
+See [`fixtures/README.md`](fixtures/README.md) for sample OFD sources, SHA-256
+checksums, and licensing notes.
