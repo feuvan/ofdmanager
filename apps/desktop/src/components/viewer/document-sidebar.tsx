@@ -208,6 +208,8 @@ export function DocumentSidebar() {
     return null;
   }
 
+  const viewKey = `${document.filePath}#${document.docIndex}@${document.activeVersionId ?? "latest"}`;
+
   return (
     <aside className="flex min-h-0 w-[190px] shrink-0 flex-col border-r border-border/80 bg-sidebar">
       <div className="m-3 grid grid-cols-2 rounded-lg bg-muted/70 p-1">
@@ -246,8 +248,8 @@ export function DocumentSidebar() {
           <div className="space-y-2">
             {document.pages.map((page) => (
               <PageThumbnail
-                key={`${document.filePath}-${page.index}`}
-                documentKey={document.filePath}
+                key={`${viewKey}-${page.index}`}
+                documentKey={viewKey}
                 index={page.index}
                 active={page.index === pageIndex}
                 onSelect={() => goToPage(page.index)}
@@ -255,7 +257,7 @@ export function DocumentSidebar() {
             ))}
           </div>
         ) : document.outline.length > 0 ? (
-          <OutlineTree key={document.filePath} nodes={document.outline} />
+          <OutlineTree key={viewKey} nodes={document.outline} />
         ) : (
           <div className="grid place-items-center px-3 py-16 text-center">
             <ListTree className="mb-3 size-6 text-muted-foreground/50" />

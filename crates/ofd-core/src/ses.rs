@@ -34,6 +34,12 @@ pub struct SesSeal {
     pub name: Option<String>,
     /// Seal type integer (`SES_ESPropertyInfo.type`).
     pub seal_type: Option<i64>,
+    /// `SES_ESPropertyInfo.certListType` (GB/T 38540 v4: `1` = cert DER list, `2` = cert digest list).
+    pub cert_list_type: Option<i64>,
+    /// Authorized signer certificates or certificate digests from `SES_ESPropertyInfo.certList`.
+    pub cert_list: Vec<Vec<u8>>,
+    /// Creation time string (`SES_ESPropertyInfo.createDate`), if present.
+    pub create_date: Option<String>,
     /// Validity start time string, if present.
     pub valid_start: Option<String>,
     /// Validity end time string, if present.
@@ -408,6 +414,9 @@ fn decode_eseal(node: &Tlv) -> Option<SesSeal> {
     // SES_ESPropertyInfo ::= SEQUENCE { type INTEGER, name UTF8String, certListType?, certList, createDate, validStart, validEnd }
     let mut seal_type = None;
     let mut name = None;
+    let mut cert_list_type = None;
+    let mut cert_list = Vec::new();
+    let mut create_date = None;
     let mut valid_start = None;
     let mut valid_end = None;
     if info_fields[2].tag == SEQUENCE {
@@ -418,6 +427,15 @@ fn decode_eseal(node: &Tlv) -> Option<SesSeal> {
         if let Some(n) = pfields.get(1).and_then(string_value) {
             name = Some(n);
         }
+        let cert_list_node = if pfields.get(2).is_some_and(|f| f.tag == INTEGER) {
+            cert_list_type = int_value(&pfields[2]);
+            pfields.get(3)
+        } else {
+            pfields.get(2)
+        };
+        if let Some(list_tlv) = cert_list_node {
+            extract_ses_cert_list(list_tlv, &mut cert_list);
+        }
         // Extract GeneralizedTime / UTCTime fields for createDate / validStart / validEnd.
         let times: Vec<String> = pfields
             .iter()
@@ -425,6 +443,7 @@ fn decode_eseal(node: &Tlv) -> Option<SesSeal> {
             .filter_map(string_value)
             .collect();
         if times.len() >= 3 {
+            create_date = Some(times[0].clone());
             valid_start = Some(times[1].clone());
             valid_end = Some(times[2].clone());
         } else if times.len() == 2 {
@@ -475,12 +494,49 @@ fn decode_eseal(node: &Tlv) -> Option<SesSeal> {
         es_id,
         name,
         seal_type,
+        cert_list_type,
+        cert_list,
+        create_date,
         valid_start,
         valid_end,
         maker_cert_der,
         maker_sign_alg_oid,
         maker_signature,
     })
+}
+
+/// Extract cert DERs or cert digests from `SES_CertList` (GB/T 38540 v4 CHOICE
+/// `[0] SEQUENCE OF OCTET STRING` / `[1] SEQUENCE OF SES_CertDigestObj`, or
+/// GM/T 0031 v1 `SEQUENCE OF OCTET STRING`).
+fn extract_ses_cert_list(node: &Tlv, out: &mut Vec<Vec<u8>>) {
+    let items = if matches!(node.tag, 0xa0 | 0xa1) {
+        let inner = children(node.content);
+        if inner.len() == 1 && inner[0].tag == SEQUENCE {
+            children(inner[0].content)
+        } else {
+            inner
+        }
+    } else if node.tag == SEQUENCE {
+        children(node.content)
+    } else {
+        return;
+    };
+    for item in items {
+        if item.tag == OCTET_STRING && !item.content.is_empty() {
+            out.push(item.content.to_vec());
+        } else if item.tag == SEQUENCE {
+            let sub = children(item.content);
+            // `SES_CertDigestObj ::= SEQUENCE { type PrintableString, value OCTET STRING }`
+            if sub.len() == 2 && is_string(sub[0].tag) && sub[1].tag == OCTET_STRING {
+                if !sub[1].content.is_empty() {
+                    out.push(sub[1].content.to_vec());
+                }
+            } else if !item.raw.is_empty() {
+                // Direct X.509 Certificate SEQUENCE
+                out.push(item.raw.to_vec());
+            }
+        }
+    }
 }
 
 /// Decode a standalone `SESeal` DER blob (e.g. `Seal.esl`).

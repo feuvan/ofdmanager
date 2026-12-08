@@ -6,6 +6,7 @@ import {
   chooseExportDestination,
   chooseMultipleDocuments,
   chooseOutputDirectory,
+  chooseTrustAnchorFiles,
   closeDocument as closeDocumentCommand,
   exportDocumentPdf,
   exportVerificationReport,
@@ -13,6 +14,7 @@ import {
   openLaunchDocument,
   printDocument,
   searchDocumentText,
+  selectDocumentView,
   startBatchExport,
   verifyDocument,
   type BatchItemStatus,
@@ -62,6 +64,7 @@ interface ViewerState {
   // Verification
   verifying: boolean;
   verification: SignatureReport[] | null;
+  trustAnchorPaths: string[];
 
   // Search
   searchOpen: boolean;
@@ -97,6 +100,10 @@ interface ViewerState {
   // Actions
   initialize: () => Promise<void>;
   openPath: (path: string) => Promise<void>;
+  switchDocumentView: (
+    docIndex: number,
+    versionId: string | null,
+  ) => Promise<void>;
   closeDocument: () => Promise<void>;
   goToPage: (pageIndex: number) => void;
   nextPage: () => void;
@@ -113,6 +120,8 @@ interface ViewerState {
 
   // Verification
   verify: () => Promise<void>;
+  pickTrustAnchors: () => Promise<void>;
+  clearTrustAnchors: () => void;
   exportReport: (format: "pdf" | "json") => Promise<void>;
 
   // Search
@@ -198,6 +207,7 @@ export const useViewerStore = create<ViewerState>((set, get) => ({
 
   verifying: false,
   verification: null,
+  trustAnchorPaths: [],
 
   searchOpen: false,
   searchQuery: "",
@@ -375,11 +385,40 @@ export const useViewerStore = create<ViewerState>((set, get) => ({
   toggleInspector: () =>
     set((state) => ({ inspectorOpen: !state.inspectorOpen })),
 
+  switchDocumentView: async (docIndex, versionId) => {
+    const generation = ++operationGeneration;
+    searchGeneration += 1;
+    set({ loading: true, error: null });
+    try {
+      const nextDoc = await selectDocumentView(docIndex, versionId);
+      if (generation !== operationGeneration) {
+        return;
+      }
+      set({
+        document: nextDoc,
+        pageIndex: 0,
+        loading: false,
+        verifying: false,
+        verification: null,
+        searchHits: [],
+        activeHitIndex: -1,
+        searching: false,
+        error: null,
+      });
+    } catch (error) {
+      if (generation !== operationGeneration) {
+        return;
+      }
+      set({ loading: false, error: errorMessage(error) });
+    }
+  },
+
   verify: async () => {
     const generation = operationGeneration;
+    const caPaths = get().trustAnchorPaths;
     set({ verifying: true, error: null });
     try {
-      const verification = await verifyDocument();
+      const verification = await verifyDocument(caPaths);
       if (generation !== operationGeneration) {
         return;
       }
@@ -390,6 +429,29 @@ export const useViewerStore = create<ViewerState>((set, get) => ({
       }
       set({ verifying: false, error: errorMessage(error) });
     }
+  },
+
+  pickTrustAnchors: async () => {
+    try {
+      const selected = await chooseTrustAnchorFiles();
+      if (selected.length === 0) {
+        return;
+      }
+      const existing = new Set(get().trustAnchorPaths);
+      for (const p of selected) {
+        existing.add(p);
+      }
+      set({ trustAnchorPaths: Array.from(existing) });
+      if (get().document && get().document!.signatureCount > 0) {
+        await get().verify();
+      }
+    } catch (error) {
+      set({ error: errorMessage(error) });
+    }
+  },
+
+  clearTrustAnchors: () => {
+    set({ trustAnchorPaths: [] });
   },
 
   exportReport: async (format) => {
@@ -406,7 +468,11 @@ export const useViewerStore = create<ViewerState>((set, get) => ({
       if (!dest) {
         return;
       }
-      const result = await exportVerificationReport(dest, format);
+      const result = await exportVerificationReport(
+        dest,
+        format,
+        get().trustAnchorPaths,
+      );
       set({ exportResult: result });
     } catch (error) {
       set({ error: errorMessage(error) });

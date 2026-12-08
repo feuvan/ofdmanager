@@ -116,6 +116,9 @@ struct LoadedDocument {
     bytes: Vec<u8>,
     version: Option<String>,
     doc_type: Option<String>,
+    doc_index: usize,
+    documents_meta: Vec<DocBodySummaryDto>,
+    active_version_id: Option<String>,
     document: Arc<ofd_core::Document>,
     fallback_fonts: Vec<Arc<Vec<u8>>>,
     renderer: Mutex<DocumentRenderer>,
@@ -292,6 +295,47 @@ struct PageLinkDto {
     attach_id: Option<String>,
 }
 
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DocBodySummaryDto {
+    index: usize,
+    title: Option<String>,
+    page_count: usize,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DocVersionDto {
+    id: String,
+    index: i32,
+    current: bool,
+    version: Option<String>,
+    name: Option<String>,
+    creation_date: Option<String>,
+    doc_root: Option<String>,
+    file_count: usize,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ExtensionPropertyDto {
+    name: String,
+    value_type: Option<String>,
+    value: String,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ExtensionDto {
+    app_name: String,
+    company: Option<String>,
+    app_version: Option<String>,
+    date: Option<String>,
+    ref_id: u64,
+    properties: Vec<ExtensionPropertyDto>,
+    extend_data_locs: Vec<String>,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct DocumentSummary {
@@ -300,6 +344,11 @@ struct DocumentSummary {
     file_size: u64,
     version: Option<String>,
     doc_type: Option<String>,
+    doc_index: usize,
+    documents: Vec<DocBodySummaryDto>,
+    active_version_id: Option<String>,
+    versions: Vec<DocVersionDto>,
+    extensions: Vec<ExtensionDto>,
     page_count: usize,
     title: Option<String>,
     author: Option<String>,
@@ -419,6 +468,9 @@ struct SignatureReportDto {
     seal_crypto_status: Option<&'static str>,
     trust_status: &'static str,
     trust_detail: Option<String>,
+    seal_cert_authorized: Option<bool>,
+    validity_warnings: Vec<String>,
+    uncovered_files: Vec<String>,
     signer_cert: Option<CertificateInfoDto>,
     seal_info: Option<SealMetadataDto>,
     references: Vec<ReferenceReportDto>,
@@ -590,6 +642,44 @@ async fn open_launch_document(
 }
 
 #[tauri::command]
+async fn select_document_view(
+    doc_index: usize,
+    version_id: Option<String>,
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<DocumentSummary, String> {
+    let loaded = current_document(state.inner())?;
+    let generation = state.load_generation.fetch_add(1, Ordering::Relaxed) + 1;
+    let resource_dir = app.path().resource_dir().ok();
+    let bytes = loaded.bytes.clone();
+    let file_path = loaded.file_path.clone();
+    let file_size = loaded.file_size;
+
+    let next_loaded = tauri::async_runtime::spawn_blocking(move || {
+        build_loaded_document_from_bytes(
+            file_path,
+            file_size,
+            bytes,
+            doc_index,
+            version_id.as_deref(),
+            resource_dir,
+        )
+    })
+    .await
+    .map_err(|error| format!("切换文档视图任务异常：{error}"))??;
+
+    if state.load_generation.load(Ordering::Relaxed) != generation {
+        return Err("文档视图切换请求已被更新的操作取代".to_string());
+    }
+    let summary = summarize_document(&next_loaded)?;
+    *state
+        .current
+        .write()
+        .map_err(|_| "文档状态写入失败".to_string())? = Some(Arc::new(next_loaded));
+    Ok(summary)
+}
+
+#[tauri::command]
 fn close_document(state: State<'_, AppState>) -> Result<(), String> {
     state.load_generation.fetch_add(1, Ordering::Relaxed);
     *state
@@ -748,10 +838,32 @@ fn signature_parse_warnings(document: &ofd_core::model::Document) -> Vec<&str> {
         .collect()
 }
 
+fn load_trust_anchor_files(ca_paths: Option<Vec<String>>) -> Result<Vec<Vec<u8>>, String> {
+    let mut anchors = Vec::new();
+    for raw_path in ca_paths.unwrap_or_default() {
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let bytes =
+            std::fs::read(trimmed).map_err(|e| format!("无法读取 CA 证书文件 {trimmed}：{e}"))?;
+        let parsed = ofd_core::sign::parse_trust_anchors_pem_or_der(&bytes);
+        if parsed.is_empty() {
+            return Err(format!("文件 {trimmed} 中未包含有效的 PEM/DER X.509 证书"));
+        }
+        anchors.extend(parsed);
+    }
+    Ok(anchors)
+}
+
 #[tauri::command]
-async fn verify_document(state: State<'_, AppState>) -> Result<Vec<SignatureReportDto>, String> {
+async fn verify_document(
+    ca_paths: Option<Vec<String>>,
+    state: State<'_, AppState>,
+) -> Result<Vec<SignatureReportDto>, String> {
     let loaded = current_document(state.inner())?;
     tauri::async_runtime::spawn_blocking(move || {
+        let trust_anchors = load_trust_anchor_files(ca_paths)?;
         let document = loaded.document();
         let sig_warnings = signature_parse_warnings(document);
         if !sig_warnings.is_empty() {
@@ -760,8 +872,15 @@ async fn verify_document(state: State<'_, AppState>) -> Result<Vec<SignatureRepo
                 sig_warnings.join("；")
             ));
         }
-        let reports = ofd_core::sign::verify(loaded.bytes.clone(), &document.signatures)
-            .map_err(|error| format!("签名校验失败：{error}"))?;
+        let reports = ofd_core::sign::verify_with_options(
+            loaded.bytes.clone(),
+            &document.signatures,
+            ofd_core::sign::VerifyOptions {
+                trust_anchors,
+                ..Default::default()
+            },
+        )
+        .map_err(|error| format!("签名校验失败：{error}"))?;
         Ok(reports.into_iter().map(signature_report_to_dto).collect())
     })
     .await
@@ -772,11 +891,13 @@ async fn verify_document(state: State<'_, AppState>) -> Result<Vec<SignatureRepo
 async fn export_verification_report(
     path: String,
     format: String,
+    ca_paths: Option<Vec<String>>,
     state: State<'_, AppState>,
 ) -> Result<ExportResult, String> {
     let loaded = current_document(state.inner())?;
     let output = PathBuf::from(path);
     tauri::async_runtime::spawn_blocking(move || {
+        let trust_anchors = load_trust_anchor_files(ca_paths)?;
         let document = loaded.document();
         let sig_warnings = signature_parse_warnings(document);
         if !sig_warnings.is_empty() {
@@ -785,8 +906,15 @@ async fn export_verification_report(
                 sig_warnings.join("；")
             ));
         }
-        let reports = ofd_core::sign::verify(loaded.bytes.clone(), &document.signatures)
-            .map_err(|e| format!("无法校验签名以生成报告：{e}"))?;
+        let reports = ofd_core::sign::verify_with_options(
+            loaded.bytes.clone(),
+            &document.signatures,
+            ofd_core::sign::VerifyOptions {
+                trust_anchors,
+                ..Default::default()
+            },
+        )
+        .map_err(|e| format!("无法校验签名以生成报告：{e}"))?;
         let file_name = loaded
             .file_path
             .file_name()
@@ -1220,12 +1348,50 @@ fn load_document(path: PathBuf, resource_dir: Option<PathBuf>) -> Result<LoadedD
         .map_err(|error| format!("无法读取文件信息：{error}"))?
         .len();
     let bytes = read_limited(&canonical_path)?;
+    build_loaded_document_from_bytes(canonical_path, file_size, bytes, 0, None, resource_dir)
+}
+
+fn build_loaded_document_from_bytes(
+    file_path: PathBuf,
+    file_size: u64,
+    bytes: Vec<u8>,
+    doc_index: usize,
+    version_id: Option<&str>,
+    resource_dir: Option<PathBuf>,
+) -> Result<LoadedDocument, String> {
     let mut package =
         ofd_core::open(bytes.clone()).map_err(|error| format!("无法解析 OFD 文档：{error}"))?;
     if package.documents.is_empty() {
         return Err("OFD 容器内不包含任何文档".to_string());
     }
-    let document = Arc::new(package.documents.remove(0));
+    let documents_meta: Vec<DocBodySummaryDto> = package
+        .documents
+        .iter()
+        .enumerate()
+        .map(|(idx, doc)| DocBodySummaryDto {
+            index: idx,
+            title: doc.metadata.title.clone(),
+            page_count: doc.pages.len(),
+        })
+        .collect();
+    if doc_index >= package.documents.len() {
+        return Err(format!(
+            "文档索引 {doc_index} 超出范围（共 {} 份子文档）",
+            package.documents.len()
+        ));
+    }
+    let active_version_id = version_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let document = if let Some(ref vid) = active_version_id {
+        Arc::new(
+            ofd_core::open_version(bytes.clone(), doc_index, vid)
+                .map_err(|error| format!("无法打开历史版本 {vid}：{error}"))?,
+        )
+    } else {
+        Arc::new(package.documents.remove(doc_index))
+    };
     let fallback_fonts = load_fallback_fonts(&document, resource_dir.as_deref());
     let mut renderer = DocumentRenderer::new(
         document.clone(),
@@ -1247,11 +1413,14 @@ fn load_document(path: PathBuf, resource_dir: Option<PathBuf>) -> Result<LoadedD
         .collect();
 
     Ok(LoadedDocument {
-        file_path: canonical_path,
+        file_path,
         file_size,
         bytes,
         version: package.version,
         doc_type: package.doc_type,
+        doc_index,
+        documents_meta,
+        active_version_id,
         document,
         fallback_fonts,
         renderer: Mutex::new(renderer),
@@ -1378,6 +1547,41 @@ fn summarize_document(loaded: &LoadedDocument) -> Result<DocumentSummary, String
             print: a.print,
         })
         .collect();
+    let versions = document
+        .versions
+        .iter()
+        .map(|v| DocVersionDto {
+            id: v.id.clone(),
+            index: v.index,
+            current: v.current,
+            version: v.version.clone(),
+            name: v.name.clone(),
+            creation_date: v.creation_date.clone(),
+            doc_root: v.doc_root.clone(),
+            file_count: v.file_list.len(),
+        })
+        .collect();
+    let extensions = document
+        .extensions
+        .iter()
+        .map(|e| ExtensionDto {
+            app_name: e.app_name.clone(),
+            company: e.company.clone(),
+            app_version: e.app_version.clone(),
+            date: e.date.clone(),
+            ref_id: e.ref_id,
+            properties: e
+                .properties
+                .iter()
+                .map(|p| ExtensionPropertyDto {
+                    name: p.name.clone(),
+                    value_type: p.value_type.clone(),
+                    value: p.value.clone(),
+                })
+                .collect(),
+            extend_data_locs: e.extend_data_locs.clone(),
+        })
+        .collect();
     let page_links = extract_page_links(loaded, &page_id_to_index);
 
     Ok(DocumentSummary {
@@ -1390,6 +1594,11 @@ fn summarize_document(loaded: &LoadedDocument) -> Result<DocumentSummary, String
         file_size: loaded.file_size,
         version: loaded.version.clone(),
         doc_type: loaded.doc_type.clone(),
+        doc_index: loaded.doc_index,
+        documents: loaded.documents_meta.clone(),
+        active_version_id: loaded.active_version_id.clone(),
+        versions,
+        extensions,
         page_count: pages.len(),
         title: metadata.title.clone(),
         author: metadata.author.clone(),
@@ -1765,6 +1974,9 @@ fn signature_report_to_dto(report: ofd_core::sign::SignatureReport) -> Signature
         seal_crypto_status,
         trust_status,
         trust_detail,
+        seal_cert_authorized: report.seal_cert_authorized,
+        validity_warnings: report.validity_warnings,
+        uncovered_files: report.uncovered_files,
         signer_cert: report.signer_cert.map(|c| CertificateInfoDto {
             subject_cn: c.subject_cn,
             subject_org: c.subject_org,
@@ -2568,6 +2780,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             open_document,
             open_launch_document,
+            select_document_view,
             close_document,
             render_page,
             get_page_text,

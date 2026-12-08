@@ -49,6 +49,10 @@ pub struct Document {
     pub attachments: Vec<Attachment>,
     /// `Document/CustomTags` — structured semantic tags (Ch 16, `CustomTags.xml`).
     pub custom_tags: Vec<CustomTag>,
+    /// `Document/Extensions` — producer extension metadata (Ch 17, `Extensions.xml`).
+    pub extensions: Vec<Extension>,
+    /// `DocBody/Versions` — version history entries (Ch 19, `DocVersion.xml`).
+    pub versions: Vec<DocVersion>,
     pub metadata: Metadata,
     /// Electronic seal stamps (GB/T 38540), rendered as appearance only.
     pub seals: Vec<Seal>,
@@ -75,6 +79,10 @@ pub struct Signature {
     pub base_loc: String,
     /// `SignedInfo/Provider/@ProviderName` — the signing component.
     pub provider: Option<String>,
+    /// `SignedInfo/Provider/@Company` — signing vendor name, if declared.
+    pub provider_company: Option<String>,
+    /// `SignedInfo/Provider/@Version` — signing component version, if declared.
+    pub provider_version: Option<String>,
     /// `SignedInfo/SignatureMethod` — signature algorithm OID (e.g. SM2-SM3).
     pub signature_method: Option<String>,
     /// `SignedInfo/SignatureDateTime`.
@@ -298,6 +306,60 @@ pub struct CustomTag {
     pub file_loc: String,
     /// Raw decoded XML content of `<FileLoc>`, if present and readable.
     pub content: Option<String>,
+}
+
+/// One key/value property inside a [`Extension`] (`CT_Extension/Property`, Ch 17).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtensionProperty {
+    pub name: String,
+    pub value_type: Option<String>,
+    pub value: String,
+}
+
+/// An extension metadata record (`CT_Extension`, GB/T 33190 Ch 17 / Appendix A.10).
+#[derive(Debug, Clone)]
+pub struct Extension {
+    pub app_name: String,
+    pub company: Option<String>,
+    pub app_version: Option<String>,
+    pub date: Option<String>,
+    pub ref_id: u64,
+    pub properties: Vec<ExtensionProperty>,
+    /// Raw inner text/XML of `<Data>` elements, if present.
+    pub data_entries: Vec<String>,
+    /// Normalized in-package paths of `<ExtendData>` entries.
+    pub extend_data_locs: Vec<String>,
+}
+
+/// One file entry inside a [`DocVersion`] (`DocVersion/FileList/File`, Ch 19).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VersionFile {
+    pub id: String,
+    pub loc: String,
+}
+
+/// A document version entry (`DocBody/Versions/Version` + `DocVersion.xml`,
+/// GB/T 33190 Ch 19 / Appendix A.12).
+#[derive(Debug, Clone)]
+pub struct DocVersion {
+    /// `Version/@ID`.
+    pub id: String,
+    /// `Version/@Index` (chronological order index).
+    pub index: i32,
+    /// `Version/@Current` (default `false`).
+    pub current: bool,
+    /// Resolved path to `DocVersion.xml`.
+    pub base_loc: String,
+    /// `DocVersion/@Version`, if present.
+    pub version: Option<String>,
+    /// `DocVersion/@Name`, if present.
+    pub name: Option<String>,
+    /// `DocVersion/@CreationDate`, if present.
+    pub creation_date: Option<String>,
+    /// Normalized in-package path of `DocVersion/DocRoot`, if readable.
+    pub doc_root: Option<String>,
+    /// Files listed in `DocVersion/FileList`.
+    pub file_list: Vec<VersionFile>,
 }
 
 /// A bookmark/outline entry (`CT_OutlineElem`) pointing at a page.

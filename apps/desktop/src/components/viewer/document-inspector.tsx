@@ -9,17 +9,21 @@ import {
   FileDown,
   FileWarning,
   Fingerprint,
+  History,
   Info,
+  Layers,
   LoaderCircle,
   Lock,
   MessageSquare,
   Paperclip,
+  Puzzle,
   ShieldAlert,
   ShieldCheck,
   ShieldQuestion,
   Tag,
   Type,
   UserRound,
+  X,
 } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
@@ -196,11 +200,53 @@ function SignatureCard({ report }: { report: SignatureReport }) {
         )}
         <div className="flex justify-between gap-2">
           <dt className="text-muted-foreground">④ 信任链</dt>
-          <dd className="text-right text-amber-600 dark:text-amber-400">
+          <dd
+            className={
+              report.trustStatus === "trusted"
+                ? "text-right text-emerald-600"
+                : "text-right text-amber-600 dark:text-amber-400"
+            }
+          >
             {report.trustStatus === "trusted" ? "CA 可信" : "未核验 CA"}
           </dd>
         </div>
+        {report.sealCertAuthorized !== null && (
+          <div className="flex justify-between gap-2">
+            <dt className="text-muted-foreground">⑤ 印章授权</dt>
+            <dd
+              className={
+                report.sealCertAuthorized
+                  ? "text-emerald-600"
+                  : "text-destructive"
+              }
+            >
+              {report.sealCertAuthorized
+                ? "签章人在 certList 内"
+                : "签章人不在 certList 内"}
+            </dd>
+          </div>
+        )}
       </dl>
+
+      {report.validityWarnings.length > 0 && (
+        <div className="mt-2 rounded-md bg-amber-500/10 p-2 text-[10px] leading-4 text-amber-700 dark:text-amber-300">
+          {report.validityWarnings.map((w, i) => (
+            <p key={i}>⚠ {w}</p>
+          ))}
+        </div>
+      )}
+
+      {report.uncoveredFiles.length > 0 && (
+        <div className="mt-2 rounded-md bg-amber-500/10 p-2 text-[10px] leading-4 text-amber-700 dark:text-amber-300">
+          <p className="font-medium">
+            ⚠ 包覆盖范围：{report.uncoveredFiles.length} 个文件未纳入签名保护
+          </p>
+          <p className="mt-0.5 truncate font-mono" title={report.uncoveredFiles.join("\n")}>
+            {report.uncoveredFiles.slice(0, 3).join(", ")}
+            {report.uncoveredFiles.length > 3 ? " …" : ""}
+          </p>
+        </div>
+      )}
 
       <button
         type="button"
@@ -292,10 +338,39 @@ function VerificationSummary() {
   const verification = useViewerStore((state) => state.verification);
   const verifying = useViewerStore((state) => state.verifying);
   const verify = useViewerStore((state) => state.verify);
+  const trustAnchorPaths = useViewerStore((state) => state.trustAnchorPaths);
+  const pickTrustAnchors = useViewerStore((state) => state.pickTrustAnchors);
+  const clearTrustAnchors = useViewerStore((state) => state.clearTrustAnchors);
   const exportReport = useViewerStore((state) => state.exportReport);
   const signatureCount =
     useViewerStore((state) => state.document?.signatureCount) ?? 0;
   const sealCount = useViewerStore((state) => state.document?.sealCount) ?? 0;
+
+  const trustAnchorBar = (
+    <div className="flex items-center justify-between gap-1.5 rounded-lg border border-border/70 bg-background/70 px-2.5 py-1.5 text-[11px]">
+      <button
+        type="button"
+        onClick={() => void pickTrustAnchors()}
+        className="truncate text-left text-primary hover:underline"
+        title="导入 PEM/DER 格式的可信 CA 根证书以验证多级证书链"
+      >
+        {trustAnchorPaths.length > 0
+          ? `已加载 ${trustAnchorPaths.length} 个 CA 信任锚（添加）`
+          : "+ 导入 CA 根证书 (PEM/DER)"}
+      </button>
+      {trustAnchorPaths.length > 0 && (
+        <button
+          type="button"
+          onClick={clearTrustAnchors}
+          aria-label="清空已加载的 CA 信任锚"
+          title="清空 CA 信任锚"
+          className="rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
+        >
+          <X className="size-3" />
+        </button>
+      )}
+    </div>
+  );
 
   if (signatureCount === 0) {
     return (
@@ -338,12 +413,14 @@ function VerificationSummary() {
           )}
           {verifying ? "正在验签..." : "开始本地验签"}
         </Button>
+        <div className="mt-2">{trustAnchorBar}</div>
       </div>
     );
   }
 
   return (
     <div className="space-y-2.5">
+      {trustAnchorBar}
       {verification.map((report) => (
         <SignatureCard key={report.id} report={report} />
       ))}
@@ -425,6 +502,10 @@ export function DocumentInspector() {
   const document = useViewerStore((state) => state.document);
   const pageIndex = useViewerStore((state) => state.pageIndex);
   const goToPage = useViewerStore((state) => state.goToPage);
+  const switchDocumentView = useViewerStore(
+    (state) => state.switchDocumentView,
+  );
+  const loading = useViewerStore((state) => state.loading);
   const [showAllWarnings, setShowAllWarnings] = useState(false);
   const [copiedWarnings, setCopiedWarnings] = useState(false);
   const [savingAttachmentId, setSavingAttachmentId] = useState<string | null>(
@@ -698,6 +779,170 @@ export function DocumentInspector() {
               <div className="space-y-1.5">
                 {document.customTags.map((tag, idx) => (
                   <CustomTagCard key={`${idx}-${tag.fileLoc}`} tag={tag} />
+                ))}
+              </div>
+            </section>
+          </>
+        )}
+
+        {(document.documents.length > 1 || document.versions.length > 0) && (
+          <>
+            <Separator />
+            <section className="p-4">
+              {document.documents.length > 1 && (
+                <div className={document.versions.length > 0 ? "mb-3" : ""}>
+                  <div className="mb-2 flex items-center gap-2">
+                    <Layers className="size-3.5 text-muted-foreground" />
+                    <h3 className="text-[11px] font-semibold tracking-wide text-muted-foreground uppercase">
+                      子文档切换 (DocBody)
+                    </h3>
+                    <Badge variant="secondary" className="ml-auto">
+                      {document.documents.length}
+                    </Badge>
+                  </div>
+                  <div className="space-y-1">
+                    {document.documents.map((docItem) => {
+                      const active =
+                        docItem.index === document.docIndex &&
+                        document.activeVersionId === null;
+                      return (
+                        <button
+                          key={docItem.index}
+                          type="button"
+                          disabled={loading || active}
+                          onClick={() =>
+                            void switchDocumentView(docItem.index, null)
+                          }
+                          className={`flex w-full items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-left text-[11px] transition-colors ${
+                            active
+                              ? "border-primary/40 bg-primary/10 font-medium text-primary"
+                              : "border-border/70 bg-muted/25 hover:bg-accent/60"
+                          }`}
+                        >
+                          <span className="truncate">
+                            #{docItem.index + 1}{" "}
+                            {docItem.title ?? `子文档 ${docItem.index + 1}`}
+                          </span>
+                          <span className="shrink-0 text-[10px] text-muted-foreground">
+                            {docItem.pageCount} 页
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {document.versions.length > 0 && (
+                <div>
+                  <div className="mb-2 flex items-center gap-2">
+                    <History className="size-3.5 text-muted-foreground" />
+                    <h3 className="text-[11px] font-semibold tracking-wide text-muted-foreground uppercase">
+                      历史版本 (Versions)
+                    </h3>
+                    <Badge variant="secondary" className="ml-auto">
+                      {document.versions.length}
+                    </Badge>
+                  </div>
+                  <div className="space-y-1">
+                    <button
+                      type="button"
+                      disabled={loading || document.activeVersionId === null}
+                      onClick={() =>
+                        void switchDocumentView(document.docIndex, null)
+                      }
+                      className={`flex w-full items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-left text-[11px] transition-colors ${
+                        document.activeVersionId === null
+                          ? "border-primary/40 bg-primary/10 font-medium text-primary"
+                          : "border-border/70 bg-muted/25 hover:bg-accent/60"
+                      }`}
+                    >
+                      <span>当前最新版本</span>
+                      <Badge variant="secondary">默认</Badge>
+                    </button>
+                    {document.versions.map((ver) => {
+                      const active = document.activeVersionId === ver.id;
+                      return (
+                        <button
+                          key={ver.id}
+                          type="button"
+                          disabled={loading || active || !ver.docRoot}
+                          onClick={() =>
+                            void switchDocumentView(document.docIndex, ver.id)
+                          }
+                          className={`flex w-full items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-left text-[11px] transition-colors disabled:opacity-60 ${
+                            active
+                              ? "border-primary/40 bg-primary/10 font-medium text-primary"
+                              : "border-border/70 bg-muted/25 hover:bg-accent/60"
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <p className="truncate">
+                              {ver.name ?? ver.version ?? `版本 ${ver.id}`}
+                            </p>
+                            {ver.creationDate && (
+                              <p className="text-[10px] text-muted-foreground">
+                                {ver.creationDate}
+                              </p>
+                            )}
+                          </div>
+                          {ver.current && <Badge variant="secondary">当前</Badge>}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </section>
+          </>
+        )}
+
+        {document.extensions.length > 0 && (
+          <>
+            <Separator />
+            <section className="p-4">
+              <div className="mb-2 flex items-center gap-2">
+                <Puzzle className="size-3.5 text-muted-foreground" />
+                <h3 className="text-[11px] font-semibold tracking-wide text-muted-foreground uppercase">
+                  扩展信息 (Extensions)
+                </h3>
+                <Badge variant="secondary" className="ml-auto">
+                  {document.extensions.length}
+                </Badge>
+              </div>
+              <div className="space-y-1.5">
+                {document.extensions.map((ext, idx) => (
+                  <div
+                    key={`${idx}-${ext.appName}-${ext.refId}`}
+                    className="rounded-lg border border-border/70 bg-muted/25 p-2.5 text-[11px]"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="truncate font-medium">
+                        {ext.appName}
+                        {ext.appVersion ? ` ${ext.appVersion}` : ""}
+                      </span>
+                      <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
+                        Ref #{ext.refId}
+                      </span>
+                    </div>
+                    {(ext.company || ext.date) && (
+                      <p className="mt-0.5 text-[10px] text-muted-foreground">
+                        {[ext.company, ext.date].filter(Boolean).join(" · ")}
+                      </p>
+                    )}
+                    {ext.properties.length > 0 && (
+                      <dl className="mt-1.5 space-y-0.5 border-t border-border/50 pt-1.5 text-[10px]">
+                        {ext.properties.map((p, pIdx) => (
+                          <div key={pIdx} className="flex justify-between gap-2">
+                            <dt className="text-muted-foreground">{p.name}</dt>
+                            <dd className="truncate font-mono" title={p.value}>
+                              {p.value || "-"}
+                            </dd>
+                          </div>
+                        ))}
+                      </dl>
+                    )}
+                  </div>
                 ))}
               </div>
             </section>

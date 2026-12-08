@@ -3715,12 +3715,75 @@ fn decode_rgba_inner(
             decode_limits.max_image_height = Some(height);
             decode_limits.max_alloc = Some(limits.max_image_bytes);
             reader.limits(decode_limits);
-            let image = reader
-                .decode()
+            let mut decoder = reader
+                .into_decoder()
+                .map_err(|e| OfdError::Render(format!("raster image decoder failed: {e}")))?;
+            let icc_profile = image::ImageDecoder::icc_profile(&mut decoder)
+                .ok()
+                .flatten();
+            let mut image = image::DynamicImage::from_decoder(decoder)
                 .map_err(|e| OfdError::Render(format!("raster image decode failed: {e}")))?
                 .to_rgba8();
             ensure_image_size(image.width(), image.height(), limits)?;
+            if let Some(icc_bytes) = icc_profile {
+                apply_embedded_rgb_icc(&mut image, &icc_bytes);
+            }
             Ok(image)
+        }
+    }
+}
+
+/// Convert decoded RGBA image pixels from an embedded RGB ICC profile (e.g.,
+/// Display P3 or Adobe RGB in JPEG/PNG/TIFF) into sRGB while preserving alpha
+/// (GB/T 33190 §10).
+fn apply_embedded_rgb_icc(image: &mut image::RgbaImage, icc_bytes: &[u8]) {
+    const MAX_EMBEDDED_ICC_BYTES: usize = 16 * 1024 * 1024;
+    if icc_bytes.is_empty() || icc_bytes.len() > MAX_EMBEDDED_ICC_BYTES {
+        return;
+    }
+    let Ok(source) = moxcms::ColorProfile::new_from_slice(icc_bytes) else {
+        return;
+    };
+    if source.color_space != moxcms::DataColorSpace::Rgb {
+        return;
+    }
+    let Ok(transform) = source.create_transform_8bit(
+        moxcms::Layout::Rgb,
+        &moxcms::ColorProfile::new_srgb(),
+        moxcms::Layout::Rgb,
+        moxcms::TransformOptions::default(),
+    ) else {
+        return;
+    };
+    let width = image.width() as usize;
+    if width == 0 {
+        return;
+    }
+    let mut row_src = vec![0u8; width * 3];
+    let mut row_dst = vec![0u8; width * 3];
+    let raw = image.as_mut();
+    for row in raw.chunks_exact_mut(width * 4) {
+        for (px, dst) in row
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(row_src.as_chunks_mut::<3>().0.iter_mut())
+        {
+            dst[0] = px[0];
+            dst[1] = px[1];
+            dst[2] = px[2];
+        }
+        if transform.transform(&row_src, &mut row_dst).is_ok() {
+            for (px, src) in row
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(row_dst.as_chunks::<3>().0.iter())
+            {
+                px[0] = src[0];
+                px[1] = src[1];
+                px[2] = src[2];
+            }
         }
     }
 }
@@ -7404,6 +7467,24 @@ mod tests {
         assert_eq!(
             edge, center,
             "fill+stroke overlap at Alpha=128 must not double-blend (edge={edge:?}, center={center:?})"
+        );
+    }
+
+    #[test]
+    fn embedded_raster_icc_converts_adobe_rgb_to_srgb_preserving_alpha() {
+        let adobe_icc = moxcms::ColorProfile::new_adobe_rgb()
+            .encode()
+            .expect("encode AdobeRGB ICC profile");
+        let mut img = image::RgbaImage::from_pixel(2, 2, image::Rgba([40, 180, 40, 128]));
+        apply_embedded_rgb_icc(&mut img, &adobe_icc);
+        let px = img.get_pixel(0, 0).0;
+        // AdobeRGB has a much wider green gamut than sRGB, so converting (40,180,40)
+        // from AdobeRGB to sRGB measurably shifts RGB while preserving alpha=128.
+        assert_eq!(px[3], 128, "alpha channel must remain untouched");
+        assert_ne!(
+            &px[0..3],
+            &[40, 180, 40],
+            "AdobeRGB ICC conversion must transform RGB values into sRGB"
         );
     }
 }

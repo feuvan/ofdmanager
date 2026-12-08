@@ -172,8 +172,17 @@ pub struct SignatureReport {
     pub seal_info: Option<SealMetadata>,
     /// Parsed signer X.509 certificate metadata.
     pub signer_cert: Option<CertificateInfo>,
-    /// Honest CA trust-chain status.
+    /// Honest CA trust-chain status (supports multi-level intermediate chains).
     pub trust_status: TrustStatus,
+    /// Whether the signer certificate is authorized by `SESeal.certList`
+    /// (`None` when the seal carries no `certList` or signature is not SES).
+    pub seal_cert_authorized: Option<bool>,
+    /// Deterministic validity-window diagnostics comparing signing time against
+    /// signer certificate `[notBefore, notAfter]` and `SESeal` `[validStart, validEnd]`.
+    pub validity_warnings: Vec<String>,
+    /// Package files outside this signature's own envelope that are NOT covered
+    /// by `SignedInfo/References` (helps detect unsigned injected pages/attachments).
+    pub uncovered_files: Vec<String>,
 }
 
 impl SignatureReport {
@@ -217,6 +226,42 @@ pub fn verify_with_limits(
     )
 }
 
+/// Parse one or more X.509 certificates from PEM (`-----BEGIN CERTIFICATE-----`)
+/// or raw DER bytes for use in [`VerifyOptions::trust_anchors`].
+pub fn parse_trust_anchors_pem_or_der(bytes: &[u8]) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        if text.contains("-----BEGIN CERTIFICATE-----") {
+            let mut in_block = false;
+            let mut b64 = String::new();
+            for line in text.lines() {
+                let trimmed = line.trim();
+                if trimmed == "-----BEGIN CERTIFICATE-----" {
+                    in_block = true;
+                    b64.clear();
+                } else if trimmed == "-----END CERTIFICATE-----" {
+                    if in_block {
+                        if let Ok(der) = base64::engine::general_purpose::STANDARD.decode(&b64) {
+                            if Certificate::from_der(&der).is_ok() {
+                                out.push(der);
+                            }
+                        }
+                    }
+                    in_block = false;
+                    b64.clear();
+                } else if in_block {
+                    b64.push_str(trimmed);
+                }
+            }
+            return out;
+        }
+    }
+    if Certificate::from_der(bytes).is_ok() {
+        out.push(bytes.to_vec());
+    }
+    out
+}
+
 /// Verify signatures with full control over container limits and trusted CA anchors.
 pub fn verify_with_options(
     ofd_bytes: Vec<u8>,
@@ -229,9 +274,14 @@ pub fn verify_with_options(
         .iter()
         .filter_map(|der| Certificate::from_der(der).ok())
         .collect();
+    let all_entries: Vec<String> = container
+        .entry_names()
+        .into_iter()
+        .filter(|name| !name.ends_with('/'))
+        .collect();
     Ok(signatures
         .iter()
-        .map(|signature| verify_one(&mut container, signature, &anchors))
+        .map(|signature| verify_one(&mut container, signature, &anchors, &all_entries))
         .collect())
 }
 
@@ -239,9 +289,10 @@ fn verify_one(
     c: &mut Container,
     sig: &Signature,
     trust_anchors: &[Certificate],
+    all_entries: &[String],
 ) -> SignatureReport {
     // Layer 1: protected file digests (GB/T 33190 §18.2.2).
-    let references = sig
+    let references: Vec<ReferenceReport> = sig
         .references
         .iter()
         .map(|r| {
@@ -266,6 +317,32 @@ fn verify_one(
         })
         .collect();
 
+    // Package integrity coverage audit: list archive files not protected by
+    // this signature's References (excluding the signature's own envelope files).
+    let mut covered: std::collections::HashSet<String> = sig
+        .references
+        .iter()
+        .map(|r| normalize_coverage_path(&r.file_ref))
+        .collect();
+    if !sig.base_loc.is_empty() {
+        covered.insert(normalize_coverage_path(&sig.base_loc));
+    }
+    if let Some(sv) = &sig.signed_value_loc {
+        covered.insert(normalize_coverage_path(sv));
+    }
+    if let Some(seal) = &sig.seal_loc {
+        covered.insert(normalize_coverage_path(seal));
+    }
+    let mut uncovered_files: Vec<String> = all_entries
+        .iter()
+        .filter(|entry| {
+            let norm = normalize_coverage_path(entry);
+            !covered.contains(&norm) && !norm.to_ascii_lowercase().ends_with("/signatures.xml")
+        })
+        .cloned()
+        .collect();
+    uncovered_files.sort();
+
     // Layers 2–4: Signature.xml hash binding, SM2 math verification, certificate info.
     let crypto_layer = verify_crypto_layer(c, sig, trust_anchors);
 
@@ -284,7 +361,14 @@ fn verify_one(
         seal_info: crypto_layer.seal_info,
         signer_cert: crypto_layer.signer_cert,
         trust_status: crypto_layer.trust_status,
+        seal_cert_authorized: crypto_layer.seal_cert_authorized,
+        validity_warnings: crypto_layer.validity_warnings,
+        uncovered_files,
     }
+}
+
+fn normalize_coverage_path(path: &str) -> String {
+    path.trim().trim_start_matches('/').replace('\\', "/")
 }
 
 struct CryptoLayerOutcome {
@@ -295,6 +379,8 @@ struct CryptoLayerOutcome {
     seal_info: Option<SealMetadata>,
     signer_cert: Option<CertificateInfo>,
     trust_status: TrustStatus,
+    seal_cert_authorized: Option<bool>,
+    validity_warnings: Vec<String>,
 }
 
 impl CryptoLayerOutcome {
@@ -307,6 +393,8 @@ impl CryptoLayerOutcome {
             seal_info: None,
             signer_cert: None,
             trust_status: TrustStatus::NoCertificate,
+            seal_cert_authorized: None,
+            validity_warnings: Vec::new(),
         }
     }
 }
@@ -348,7 +436,7 @@ fn verify_crypto_layer(
         });
 
         let (signer_cert, trust_status, cert_parsed) =
-            parse_and_check_cert(&ses.signer_cert_der, trust_anchors);
+            parse_and_check_cert(&ses.signer_cert_der, &[], trust_anchors);
 
         let crypto_status = if data_hash_ok != Some(true) {
             CryptoStatus::DataHashMismatch
@@ -358,10 +446,10 @@ fn verify_crypto_layer(
             CryptoStatus::MalformedSignedValue("invalid signer X.509 certificate".into())
         };
 
-        let (seal_info, seal_crypto_status) = match ses.eseal {
+        let (seal_info, seal_crypto_status, seal_cert_authorized) = match ses.eseal {
             Some(ref seal) => {
                 let (maker_cert_info, _, maker_cert_parsed) = match seal.maker_cert_der.as_deref() {
-                    Some(der) => parse_and_check_cert(der, trust_anchors),
+                    Some(der) => parse_and_check_cert(der, &[], trust_anchors),
                     None => (None, TrustStatus::NoCertificate, None),
                 };
                 let mut seal_status =
@@ -395,6 +483,7 @@ fn verify_crypto_layer(
                         seal_status = Some(CryptoStatus::SignatureInvalid);
                     }
                 }
+                let authorized = check_seal_cert_authorized(&ses.signer_cert_der, seal);
                 let meta = SealMetadata {
                     version: seal.version,
                     vid: seal.vid.clone(),
@@ -405,10 +494,17 @@ fn verify_crypto_layer(
                     valid_end: seal.valid_end.clone(),
                     maker_cert: maker_cert_info,
                 };
-                (Some(meta), seal_status)
+                (Some(meta), seal_status, authorized)
             }
-            None => (None, None),
+            None => (None, None, None),
         };
+
+        let signing_time = sig
+            .signature_date_time
+            .as_deref()
+            .or(ses.time_info.as_deref());
+        let validity_warnings =
+            check_validity_windows(signing_time, signer_cert.as_ref(), seal_info.as_ref());
 
         return CryptoLayerOutcome {
             format,
@@ -418,6 +514,8 @@ fn verify_crypto_layer(
             seal_info,
             signer_cert,
             trust_status,
+            seal_cert_authorized,
+            validity_warnings,
         };
     }
 
@@ -428,9 +526,14 @@ fn verify_crypto_layer(
             _ => None,
         };
 
+        let bundle_certs: Vec<Certificate> = cms
+            .certificates
+            .iter()
+            .filter_map(|der| Certificate::from_der(der).ok())
+            .collect();
         let cert_der = select_cms_signer_cert(&cms.certificates, cms.signer_id.as_ref());
         let (signer_cert, trust_status, cert_parsed) = match cert_der {
-            Some(der) => parse_and_check_cert(der, trust_anchors),
+            Some(der) => parse_and_check_cert(der, &bundle_certs, trust_anchors),
             None => (None, TrustStatus::NoCertificate, None),
         };
 
@@ -476,6 +579,12 @@ fn verify_crypto_layer(
             CryptoStatus::MalformedSignedValue("no valid signer X.509 certificate in CMS".into())
         };
 
+        let validity_warnings = check_validity_windows(
+            sig.signature_date_time.as_deref(),
+            signer_cert.as_ref(),
+            None,
+        );
+
         return CryptoLayerOutcome {
             format: SignatureFormat::CmsSignedData,
             data_hash_ok,
@@ -484,6 +593,8 @@ fn verify_crypto_layer(
             seal_info: None,
             signer_cert,
             trust_status,
+            seal_cert_authorized: None,
+            validity_warnings,
         };
     }
 
@@ -497,6 +608,8 @@ fn verify_crypto_layer(
         seal_info: None,
         signer_cert: None,
         trust_status: TrustStatus::NoCertificate,
+        seal_cert_authorized: None,
+        validity_warnings: Vec::new(),
     }
 }
 
@@ -607,8 +720,169 @@ fn verify_signature_with_cert(
     }
 }
 
+fn check_seal_cert_authorized(signer_cert_der: &[u8], seal: &crate::ses::SesSeal) -> Option<bool> {
+    if seal.cert_list.is_empty() {
+        return None;
+    }
+    let sm3_digest = sm3::Sm3::digest(signer_cert_der);
+    let sha256_digest = sha2::Sha256::digest(signer_cert_der);
+    let sha1_digest = sha1::Sha1::digest(signer_cert_der);
+    let matched = seal.cert_list.iter().any(|entry| {
+        if seal.cert_list_type == Some(2) {
+            entry.as_slice() == sm3_digest.as_slice()
+                || entry.as_slice() == sha256_digest.as_slice()
+                || entry.as_slice() == sha1_digest.as_slice()
+                || entry.as_slice() == signer_cert_der
+        } else {
+            entry.as_slice() == signer_cert_der
+                || entry.as_slice() == sm3_digest.as_slice()
+                || entry.as_slice() == sha256_digest.as_slice()
+        }
+    });
+    Some(matched)
+}
+
+/// Parse common OFD/ASN.1 UTC timestamp formats into a comparable tuple
+/// `(year, month, day, hour, minute, second)`.
+fn parse_utc_timestamp(raw: &str) -> Option<(i32, u8, u8, u8, u8, u8)> {
+    let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.len() >= 14 {
+        let y: i32 = digits[0..4].parse().ok()?;
+        let m: u8 = digits[4..6].parse().ok()?;
+        let d: u8 = digits[6..8].parse().ok()?;
+        let hh: u8 = digits[8..10].parse().ok()?;
+        let mm: u8 = digits[10..12].parse().ok()?;
+        let ss: u8 = digits[12..14].parse().ok()?;
+        if (1..=12).contains(&m) && (1..=31).contains(&d) && hh <= 23 && mm <= 59 && ss <= 60 {
+            return Some((y, m, d, hh, mm, ss));
+        }
+    } else if digits.len() == 12 {
+        // ASN.1 UTCTime YYMMDDHHMMSS(Z) (RFC 5280 §4.1.2.5.1: 00-49 => 2000+, 50-99 => 1900+)
+        let yy: i32 = digits[0..2].parse().ok()?;
+        let y = if yy >= 50 { 1900 + yy } else { 2000 + yy };
+        let m: u8 = digits[2..4].parse().ok()?;
+        let d: u8 = digits[4..6].parse().ok()?;
+        let hh: u8 = digits[6..8].parse().ok()?;
+        let mm: u8 = digits[8..10].parse().ok()?;
+        let ss: u8 = digits[10..12].parse().ok()?;
+        if (1..=12).contains(&m) && (1..=31).contains(&d) && hh <= 23 && mm <= 59 && ss <= 60 {
+            return Some((y, m, d, hh, mm, ss));
+        }
+    } else if digits.len() == 8 {
+        let y: i32 = digits[0..4].parse().ok()?;
+        let m: u8 = digits[4..6].parse().ok()?;
+        let d: u8 = digits[6..8].parse().ok()?;
+        if (1..=12).contains(&m) && (1..=31).contains(&d) {
+            return Some((y, m, d, 0, 0, 0));
+        }
+    }
+    None
+}
+
+fn check_validity_windows(
+    signing_time: Option<&str>,
+    signer_cert: Option<&CertificateInfo>,
+    seal_info: Option<&SealMetadata>,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let Some(sign_ts) = signing_time.and_then(parse_utc_timestamp) else {
+        return warnings;
+    };
+    if let Some(cert) = signer_cert {
+        if let Some(nb) = parse_utc_timestamp(&cert.not_before) {
+            if sign_ts < nb {
+                warnings.push(format!(
+                    "signing time predates signer certificate validity ({})",
+                    cert.not_before
+                ));
+            }
+        }
+        if let Some(na) = parse_utc_timestamp(&cert.not_after) {
+            if sign_ts > na {
+                warnings.push(format!(
+                    "signing time exceeds signer certificate expiry ({})",
+                    cert.not_after
+                ));
+            }
+        }
+    }
+    if let Some(seal) = seal_info {
+        if let Some(vs) = seal.valid_start.as_deref().and_then(parse_utc_timestamp) {
+            if sign_ts < vs {
+                warnings.push(format!(
+                    "signing time predates SESeal validStart ({})",
+                    seal.valid_start.as_deref().unwrap_or("")
+                ));
+            }
+        }
+        if let Some(ve) = seal.valid_end.as_deref().and_then(parse_utc_timestamp) {
+            if sign_ts > ve {
+                warnings.push(format!(
+                    "signing time exceeds SESeal validEnd ({})",
+                    seal.valid_end.as_deref().unwrap_or("")
+                ));
+            }
+        }
+    }
+    warnings
+}
+
+fn verify_cert_issued_by(child: &Certificate, issuer: &Certificate) -> bool {
+    if issuer.tbs_certificate.subject != child.tbs_certificate.issuer {
+        return false;
+    }
+    let Ok(tbs_der) = child.tbs_certificate.to_der() else {
+        return false;
+    };
+    let sig_oid = child.signature_algorithm.oid.to_string();
+    let sig_bytes = child.signature.raw_bytes();
+    verify_signature_with_cert(issuer, &sig_oid, &tbs_der, sig_bytes) == CryptoStatus::Verified
+}
+
+/// Walk up to 8 levels of X.509 issuer certificates (from CMS intermediates
+/// and caller-supplied trust anchors) to verify whether `leaf` chains to any
+/// caller-supplied trust anchor.
+fn check_trust_chain(
+    leaf: &Certificate,
+    intermediates: &[Certificate],
+    trust_anchors: &[Certificate],
+) -> bool {
+    const MAX_CHAIN_DEPTH: usize = 8;
+    if trust_anchors.is_empty() {
+        return false;
+    }
+    let mut visited: Vec<&Certificate> = Vec::with_capacity(MAX_CHAIN_DEPTH + 1);
+    let mut current = leaf;
+    for _ in 0..MAX_CHAIN_DEPTH {
+        if trust_anchors.iter().any(|anchor| anchor == current) {
+            return true;
+        }
+        if trust_anchors
+            .iter()
+            .any(|anchor| verify_cert_issued_by(current, anchor))
+        {
+            return true;
+        }
+        if current.tbs_certificate.subject == current.tbs_certificate.issuer {
+            // Self-signed certificate not in trust_anchors.
+            return false;
+        }
+        visited.push(current);
+        let next = intermediates
+            .iter()
+            .chain(trust_anchors.iter())
+            .find(|cand| !visited.contains(cand) && verify_cert_issued_by(current, cand));
+        match next {
+            Some(issuer) => current = issuer,
+            None => return false,
+        }
+    }
+    false
+}
+
 fn parse_and_check_cert(
     der: &[u8],
+    intermediates: &[Certificate],
     trust_anchors: &[Certificate],
 ) -> (Option<CertificateInfo>, TrustStatus, Option<Certificate>) {
     let cert = match Certificate::from_der(der) {
@@ -675,21 +949,9 @@ fn parse_and_check_cert(
         self_signed,
     };
 
-    // Check against caller-supplied trust anchors (pure Rust, no OS I/O).
-    let trusted = trust_anchors.iter().any(|anchor| {
-        if anchor == &cert {
-            return true;
-        }
-        if anchor.tbs_certificate.subject != cert.tbs_certificate.issuer {
-            return false;
-        }
-        let Ok(tbs_der) = cert.tbs_certificate.to_der() else {
-            return false;
-        };
-        let sig_oid = cert.signature_algorithm.oid.to_string();
-        let sig_bytes = cert.signature.raw_bytes();
-        verify_signature_with_cert(anchor, &sig_oid, &tbs_der, sig_bytes) == CryptoStatus::Verified
-    });
+    // Check against caller-supplied trust anchors, walking any intermediate CAs
+    // bundled in the signature or supplied in `trust_anchors` (pure Rust, no OS I/O).
+    let trusted = check_trust_chain(&cert, intermediates, trust_anchors);
 
     let trust_status = if trusted {
         TrustStatus::TrustedByAnchor
@@ -932,12 +1194,140 @@ mod tests {
             seal_info: None,
             signer_cert: None,
             trust_status: TrustStatus::UntrustedNoAnchor,
+            seal_cert_authorized: None,
+            validity_warnings: Vec::new(),
+            uncovered_files: Vec::new(),
         };
         assert!(!base.crypto_ok());
 
         let mut ok_report = base;
         ok_report.seal_crypto_status = Some(CryptoStatus::Verified);
         assert!(ok_report.crypto_ok());
+    }
+
+    #[test]
+    fn seal_cert_list_authorization_matches_der_and_sm3_digest() {
+        let cert_a = b"mock-signer-cert-der-A";
+        let cert_b = b"mock-signer-cert-der-B";
+        let digest_a = sm3::Sm3::digest(cert_a).to_vec();
+
+        let seal_der_list = crate::ses::SesSeal {
+            maker_tbs_der: Vec::new(),
+            version: Some(4),
+            vid: None,
+            es_id: None,
+            name: None,
+            seal_type: None,
+            cert_list_type: Some(1),
+            cert_list: vec![cert_a.to_vec()],
+            create_date: None,
+            valid_start: None,
+            valid_end: None,
+            maker_cert_der: None,
+            maker_sign_alg_oid: None,
+            maker_signature: None,
+        };
+        assert_eq!(
+            check_seal_cert_authorized(cert_a, &seal_der_list),
+            Some(true)
+        );
+        assert_eq!(
+            check_seal_cert_authorized(cert_b, &seal_der_list),
+            Some(false)
+        );
+
+        let mut seal_digest_list = seal_der_list;
+        seal_digest_list.cert_list_type = Some(2);
+        seal_digest_list.cert_list = vec![digest_a];
+        assert_eq!(
+            check_seal_cert_authorized(cert_a, &seal_digest_list),
+            Some(true)
+        );
+        assert_eq!(
+            check_seal_cert_authorized(cert_b, &seal_digest_list),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn validity_window_and_package_coverage_audit_work() {
+        let cert = CertificateInfo {
+            subject_cn: Some("Signer".into()),
+            subject_org: None,
+            subject_ou: None,
+            issuer_cn: None,
+            issuer_org: None,
+            serial_hex: "01".into(),
+            not_before: "2025-01-01T00:00:00Z".into(),
+            not_after: "2026-01-01T00:00:00Z".into(),
+            public_key_alg: "SM2".into(),
+            self_signed: false,
+        };
+        let seal = SealMetadata {
+            version: Some(4),
+            vid: None,
+            es_id: None,
+            name: None,
+            seal_type: None,
+            valid_start: Some("2025-06-01T00:00:00Z".into()),
+            valid_end: Some("2026-06-01T00:00:00Z".into()),
+            maker_cert: None,
+        };
+        // Inside both windows => 0 warnings
+        assert!(
+            check_validity_windows(Some("2025-09-01 12:00:00"), Some(&cert), Some(&seal))
+                .is_empty()
+        );
+        // After cert expiry => 1 warning
+        let expired = check_validity_windows(Some("2026-03-01 00:00:00"), Some(&cert), Some(&seal));
+        assert_eq!(expired.len(), 1);
+        assert!(expired[0].contains("expiry"));
+
+        // Package coverage audit detects unsigned injected entry
+        let doc_bytes = b"<Document/>".as_slice();
+        let digest_b64 =
+            base64::engine::general_purpose::STANDARD.encode(sm3::Sm3::digest(doc_bytes));
+        let zip_bytes = archive(&[
+            ("Doc_0/Document.xml", doc_bytes),
+            ("Doc_0/Injected.xml", b"<Evil/>"),
+        ]);
+        let sig = Signature {
+            id: "s1".into(),
+            base_loc: "Doc_0/Signs/Sign_0/Signature.xml".into(),
+            references: vec![crate::model::SignReference {
+                file_ref: "/Doc_0/Document.xml".into(),
+                check_method: "SM3".into(),
+                check_value: digest_b64,
+            }],
+            ..Default::default()
+        };
+        let reports = verify(zip_bytes, &[sig]).unwrap();
+        assert_eq!(reports[0].uncovered_files, vec!["Doc_0/Injected.xml"]);
+    }
+
+    #[test]
+    fn parse_trust_anchors_ignores_garbage_and_parses_pem_from_fixture_cert() {
+        assert!(parse_trust_anchors_pem_or_der(b"not a cert").is_empty());
+        let fixture = std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../fixtures/v4-ride-right.ofd"),
+        )
+        .unwrap();
+        let pkg = crate::open(fixture.clone()).unwrap();
+        let mut container = Container::open(fixture).unwrap();
+        let sv_loc = pkg.documents[0].signatures[0]
+            .signed_value_loc
+            .as_deref()
+            .unwrap();
+        let sv = container.read_normalized(sv_loc).unwrap();
+        let ses = decode_ses_signature(&sv).unwrap();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&ses.signer_cert_der);
+        let pem = format!("-----BEGIN CERTIFICATE-----\n{b64}\n-----END CERTIFICATE-----\n");
+        assert_eq!(parse_trust_anchors_pem_or_der(pem.as_bytes()).len(), 1);
+        assert_eq!(
+            parse_trust_anchors_pem_or_der(&ses.signer_cert_der).len(),
+            1
+        );
     }
 
     fn archive(entries: &[(&str, &[u8])]) -> Vec<u8> {

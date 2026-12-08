@@ -173,10 +173,17 @@ pub fn parse_with_limits(bytes: Vec<u8>, limits: ContainerLimits) -> Result<OfdP
         let signatures = child_text(doc_body, "Signatures")
             .map(|path| join("", &path))
             .filter(|path| !path.is_empty());
+        let mut version_warnings = Vec::new();
+        let versions = parse_doc_versions(&mut c, doc_body, &mut version_warnings, &mut budget)?;
         let mut document = parse_document(&mut c, &doc_root, signatures, metadata, &mut budget)?;
+        document.versions = versions;
         let mut path_warnings = c.take_compatibility_path_warnings();
-        if !ofd_warnings.is_empty() || !path_warnings.is_empty() {
-            let prefix = ofd_warnings.iter().cloned().chain(path_warnings.drain(..));
+        if !ofd_warnings.is_empty() || !version_warnings.is_empty() || !path_warnings.is_empty() {
+            let prefix = ofd_warnings
+                .iter()
+                .cloned()
+                .chain(version_warnings)
+                .chain(path_warnings.drain(..));
             document.warnings.splice(0..0, prefix);
         }
         documents.push(document);
@@ -191,6 +198,66 @@ pub fn parse_with_limits(bytes: Vec<u8>, limits: ContainerLimits) -> Result<OfdP
         doc_type: ofd.attribute("DocType").map(|s| s.to_string()),
         documents,
     })
+}
+
+/// Open a specific historical version (`DocBody/Versions/Version`, GB/T 33190 Ch 19)
+/// of document `doc_index` from an OFD package.
+pub fn parse_version_with_limits(
+    bytes: Vec<u8>,
+    doc_index: usize,
+    version_id: &str,
+    limits: ContainerLimits,
+) -> Result<Document> {
+    let mut c = Container::open_with_limits(bytes, limits)?;
+    let mut budget = ParseBudget::default();
+    let root_xml = read_str(&mut c, "OFD.xml")?;
+    let xml = XmlDoc::parse(&root_xml)?;
+    validate_xml_structure_with_budget(xml.root_element(), &mut budget)?;
+    let ofd = xml.root_element();
+    validate_ofd_root(ofd, "OFD", "OFD.xml")?;
+    let mut ofd_warnings = Vec::new();
+    warn_nonstandard_namespaces(ofd, "OFD.xml", &mut ofd_warnings);
+    ofd_warnings.extend(c.take_compatibility_path_warnings());
+
+    let doc_body = children(ofd, "DocBody")
+        .nth(doc_index)
+        .ok_or_else(|| OfdError::Malformed(format!("no DocBody at index {doc_index}")))?;
+    let metadata = doc_body
+        .children()
+        .find(|n| local(n) == "DocInfo")
+        .map(parse_doc_info)
+        .unwrap_or_default();
+    let signatures = child_text(doc_body, "Signatures")
+        .map(|path| join("", &path))
+        .filter(|path| !path.is_empty());
+    let mut version_warnings = Vec::new();
+    let versions = parse_doc_versions(&mut c, doc_body, &mut version_warnings, &mut budget)?;
+    let target = versions
+        .iter()
+        .find(|v| v.id == version_id)
+        .ok_or_else(|| {
+            OfdError::Malformed(format!(
+                "document {doc_index} has no version with ID {version_id:?}"
+            ))
+        })?;
+    let doc_root = target.doc_root.clone().ok_or_else(|| {
+        OfdError::Malformed(format!(
+            "version {version_id:?} has no readable DocRoot in {}",
+            target.base_loc
+        ))
+    })?;
+    let mut document = parse_document(&mut c, &doc_root, signatures, metadata, &mut budget)?;
+    document.versions = versions;
+    let mut path_warnings = c.take_compatibility_path_warnings();
+    if !ofd_warnings.is_empty() || !version_warnings.is_empty() || !path_warnings.is_empty() {
+        let prefix = ofd_warnings
+            .iter()
+            .cloned()
+            .chain(version_warnings)
+            .chain(path_warnings.drain(..));
+        document.warnings.splice(0..0, prefix);
+    }
+    Ok(document)
 }
 
 fn parse_doc_info(node: Node) -> Metadata {
@@ -599,6 +666,18 @@ fn parse_document(
         )?;
     }
 
+    // Producer extension metadata (GB/T 33190 Ch 17, referenced from Document.xml).
+    let mut extensions = Vec::new();
+    if let Some(extensions_ref) = child_text(root, "Extensions") {
+        parse_extensions(
+            c,
+            &join(&dir, &extensions_ref),
+            &mut extensions,
+            &mut warnings,
+            budget,
+        )?;
+    }
+
     let permissions = child(root, "Permissions").map(parse_permissions);
     let v_preferences = child(root, "VPreferences").map(parse_v_preferences);
 
@@ -636,6 +715,8 @@ fn parse_document(
         v_preferences,
         attachments,
         custom_tags,
+        extensions,
+        versions: Vec::new(),
         metadata,
         seals,
         annotations,
@@ -1039,13 +1120,19 @@ fn parse_signatures(
             .and_then(|s| child_text(s, "BaseLoc"))
             .filter(|s| !s.is_empty());
 
+        let provider_node = signed_info.and_then(|si| child(si, "Provider"));
         sigs.push(Signature {
             id,
             sig_type,
             base_loc: base.clone(),
-            provider: signed_info
-                .and_then(|si| child(si, "Provider"))
+            provider: provider_node
                 .and_then(|p| p.attribute("ProviderName"))
+                .map(|s| s.to_string()),
+            provider_company: provider_node
+                .and_then(|p| p.attribute("Company"))
+                .map(|s| s.to_string()),
+            provider_version: provider_node
+                .and_then(|p| p.attribute("Version"))
                 .map(|s| s.to_string()),
             signature_method: signed_info.and_then(|si| child_text(si, "SignatureMethod")),
             signature_date_time: signed_info.and_then(|si| child_text(si, "SignatureDateTime")),
@@ -1859,6 +1946,215 @@ fn parse_custom_tags(
     Ok(())
 }
 
+/// Parse `Extensions.xml` (GB/T 33190 Ch 17 / Appendix A.10).
+fn parse_extensions(
+    c: &mut Container,
+    extensions_path: &str,
+    out: &mut Vec<Extension>,
+    warnings: &mut Vec<String>,
+    budget: &mut ParseBudget,
+) -> Result<()> {
+    let list_xml = match read_str(c, extensions_path) {
+        Ok(xml) => xml,
+        Err(err @ OfdError::ResourceLimit(_)) => return Err(err),
+        Err(_) => {
+            warnings.push(format!("Extensions {extensions_path}: unreadable"));
+            return Ok(());
+        }
+    };
+    let Ok(list) = XmlDoc::parse(&list_xml) else {
+        warnings.push(format!("Extensions {extensions_path}: malformed xml"));
+        return Ok(());
+    };
+    if let Err(error) = validate_ofd_root(list.root_element(), "Extensions", extensions_path) {
+        warnings.push(format!("Extensions {extensions_path}: {error}"));
+        return Ok(());
+    }
+    warn_nonstandard_namespaces(list.root_element(), extensions_path, warnings);
+    validate_xml_structure_with_budget(list.root_element(), budget)?;
+    let dir = parent_dir(extensions_path);
+
+    for node in list
+        .root_element()
+        .children()
+        .filter(|n| local(n) == "Extension")
+    {
+        let app_name = node.attribute("AppName").unwrap_or("").trim().to_string();
+        if app_name.is_empty() {
+            warnings.push(format!(
+                "Extensions {extensions_path}: Extension missing required AppName"
+            ));
+        }
+        let ref_id = match node
+            .attribute("RefId")
+            .and_then(|s| s.trim().parse::<u64>().ok())
+        {
+            Some(id) => id,
+            None => {
+                warnings.push(format!(
+                    "Extensions {extensions_path}: Extension {app_name:?} missing valid required RefId"
+                ));
+                0
+            }
+        };
+        let mut properties = Vec::new();
+        let mut data_entries = Vec::new();
+        let mut extend_data_locs = Vec::new();
+        for item in node.children().filter(|n| n.is_element()) {
+            match local(&item) {
+                "Property" => {
+                    let name = item.attribute("Name").unwrap_or("").trim().to_string();
+                    if name.is_empty() {
+                        warnings.push(format!(
+                            "Extensions {extensions_path}: Property missing required Name"
+                        ));
+                    }
+                    properties.push(ExtensionProperty {
+                        name,
+                        value_type: item
+                            .attribute("Type")
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty()),
+                        value: item.text().unwrap_or("").trim().to_string(),
+                    });
+                }
+                "Data" => {
+                    let range = item.range();
+                    let raw = list_xml
+                        .get(range)
+                        .map(|s| s.trim().to_string())
+                        .unwrap_or_default();
+                    if !raw.is_empty() {
+                        data_entries.push(raw);
+                    }
+                }
+                "ExtendData" => {
+                    if let Some(loc) = item.text().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                        extend_data_locs.push(join(&dir, loc));
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.push(Extension {
+            app_name,
+            company: node
+                .attribute("Company")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            app_version: node
+                .attribute("AppVersion")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            date: node
+                .attribute("Date")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            ref_id,
+            properties,
+            data_entries,
+            extend_data_locs,
+        });
+    }
+    Ok(())
+}
+
+/// Parse `DocBody/Versions` and each referenced `DocVersion.xml` (GB/T 33190
+/// Ch 19 / Appendix A.12).
+fn parse_doc_versions(
+    c: &mut Container,
+    doc_body: Node,
+    warnings: &mut Vec<String>,
+    budget: &mut ParseBudget,
+) -> Result<Vec<DocVersion>> {
+    let Some(versions_node) = child(doc_body, "Versions") else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for ver in versions_node.children().filter(|n| local(n) == "Version") {
+        let id = ver.attribute("ID").unwrap_or("").trim().to_string();
+        let index = ver
+            .attribute("Index")
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .unwrap_or(0);
+        let current = attr_xs_boolean(ver, "Current", false);
+        let Some(raw_loc) = ver
+            .attribute("BaseLoc")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            warnings.push(format!("Versions: Version {id:?} missing required BaseLoc"));
+            continue;
+        };
+        let base_loc = join("", raw_loc);
+        let ver_dir = parent_dir(&base_loc);
+
+        let mut version = None;
+        let mut name = None;
+        let mut creation_date = None;
+        let mut doc_root = None;
+        let mut file_list = Vec::new();
+
+        match read_str(c, &base_loc) {
+            Ok(xml_str) => match XmlDoc::parse(&xml_str) {
+                Ok(vdoc) => {
+                    let vroot = vdoc.root_element();
+                    if let Err(err) = validate_ofd_root(vroot, "DocVersion", &base_loc) {
+                        warnings.push(format!("DocVersion {base_loc}: {err}"));
+                    } else {
+                        warn_nonstandard_namespaces(vroot, &base_loc, warnings);
+                        validate_xml_structure_with_budget(vroot, budget)?;
+                        version = vroot
+                            .attribute("Version")
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty());
+                        name = vroot
+                            .attribute("Name")
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty());
+                        creation_date = vroot
+                            .attribute("CreationDate")
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty());
+                        doc_root = child_text(vroot, "DocRoot")
+                            .map(|loc| join(&ver_dir, &loc))
+                            .filter(|s| !s.is_empty());
+                        if let Some(files) = child(vroot, "FileList") {
+                            for f in files.children().filter(|n| local(n) == "File") {
+                                let fid = f.attribute("ID").unwrap_or("").trim().to_string();
+                                if let Some(loc) = f.text().map(str::trim).filter(|s| !s.is_empty())
+                                {
+                                    file_list.push(VersionFile {
+                                        id: fid,
+                                        loc: join(&ver_dir, loc),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(_) => warnings.push(format!("DocVersion {base_loc}: malformed xml")),
+            },
+            Err(err @ OfdError::ResourceLimit(_)) => return Err(err),
+            Err(_) => warnings.push(format!("DocVersion {base_loc}: unreadable")),
+        }
+
+        out.push(DocVersion {
+            id,
+            index,
+            current,
+            base_loc,
+            version,
+            name,
+            creation_date,
+            doc_root,
+            file_list,
+        });
+    }
+    out.sort_by_key(|v| v.index);
+    Ok(out)
+}
+
 fn parse_cap(s: Option<&str>) -> LineCap {
     match s {
         Some("Round") => LineCap::Round,
@@ -2446,8 +2742,8 @@ fn parse_resources(
                 for cs in group.children().filter(|n| local(n) == "ColorSpace") {
                     let id = attr_u64(cs, "ID");
                     let kind = match cs.attribute("Type") {
-                        Some("GRAY") => ColorSpaceKind::Gray,
-                        Some("CMYK") => ColorSpaceKind::Cmyk,
+                        Some(t) if t.eq_ignore_ascii_case("GRAY") => ColorSpaceKind::Gray,
+                        Some(t) if t.eq_ignore_ascii_case("CMYK") => ColorSpaceKind::Cmyk,
                         _ => ColorSpaceKind::Rgb,
                     };
                     let bits_per_component = cs
@@ -5837,5 +6133,160 @@ mod tests {
             panic!("expected Pattern color");
         };
         assert_eq!(pattern.thumbnail, Some(42));
+    }
+
+    #[test]
+    fn extensions_versions_and_multi_doc_body_open_version() {
+        let entries: &[(&str, &[u8])] = &[
+            (
+                "OFD.xml",
+                br#"<OFD xmlns="http://www.ofdspec.org/2016" Version="1.1" DocType="OFD">
+                      <DocBody>
+                        <DocInfo><Title>Primary</Title></DocInfo>
+                        <DocRoot>Doc_0/Document.xml</DocRoot>
+                        <Versions>
+                          <Version ID="v1" Index="1" Current="false" BaseLoc="Doc_0/Versions/Ver_1.xml"/>
+                          <Version ID="v2" Index="2" Current="true" BaseLoc="Doc_0/Versions/Ver_2.xml"/>
+                        </Versions>
+                      </DocBody>
+                      <DocBody>
+                        <DocInfo><Title>Secondary</Title></DocInfo>
+                        <DocRoot>Doc_1/Document.xml</DocRoot>
+                      </DocBody>
+                    </OFD>"#,
+            ),
+            (
+                "Doc_0/Versions/Ver_1.xml",
+                br#"<DocVersion xmlns="http://www.ofdspec.org/2016" ID="v1" Version="1.0" Name="Initial" CreationDate="2026-01-01">
+                      <FileList>
+                        <File ID="f1">/Doc_0/Document_v1.xml</File>
+                      </FileList>
+                      <DocRoot>/Doc_0/Document_v1.xml</DocRoot>
+                    </DocVersion>"#,
+            ),
+            (
+                "Doc_0/Versions/Ver_2.xml",
+                br#"<DocVersion xmlns="http://www.ofdspec.org/2016" ID="v2" Version="2.0" Name="Revised" CreationDate="2026-02-01">
+                      <FileList>
+                        <File ID="f1">/Doc_0/Document.xml</File>
+                      </FileList>
+                      <DocRoot>/Doc_0/Document.xml</DocRoot>
+                    </DocVersion>"#,
+            ),
+            (
+                "Doc_0/Document_v1.xml",
+                br#"<Document xmlns="http://www.ofdspec.org/2016">
+                      <CommonData>
+                        <MaxUnitID>10</MaxUnitID>
+                        <PageArea><PhysicalBox>0 0 100 100</PhysicalBox></PageArea>
+                      </CommonData>
+                      <Pages><Page ID="1" BaseLoc="Pages/Page_0.xml"/></Pages>
+                    </Document>"#,
+            ),
+            (
+                "Doc_0/Document.xml",
+                br#"<Document xmlns="http://www.ofdspec.org/2016">
+                      <CommonData>
+                        <MaxUnitID>20</MaxUnitID>
+                        <PageArea><PhysicalBox>0 0 100 100</PhysicalBox></PageArea>
+                        <DocumentRes>Res.xml</DocumentRes>
+                      </CommonData>
+                      <Pages>
+                        <Page ID="1" BaseLoc="Pages/Page_0.xml"/>
+                        <Page ID="2" BaseLoc="Pages/Page_1.xml"/>
+                      </Pages>
+                      <Extensions>Exts/Extensions.xml</Extensions>
+                    </Document>"#,
+            ),
+            (
+                "Doc_0/Res.xml",
+                br#"<Res xmlns="http://www.ofdspec.org/2016" BaseLoc="Res">
+                      <ColorSpaces>
+                        <ColorSpace ID="5" Type="Gray"/>
+                        <ColorSpace ID="6" Type="Cmyk"/>
+                      </ColorSpaces>
+                    </Res>"#,
+            ),
+            (
+                "Doc_0/Exts/Extensions.xml",
+                br#"<Extensions xmlns="http://www.ofdspec.org/2016">
+                      <Extension AppName="ArchiveTool" Company="GovCorp" AppVersion="3.2" Date="2026-02-01T12:00:00" RefId="1">
+                        <Property Name="Retention" Type="string">Permanent</Property>
+                        <Data><Tag>Meta</Tag></Data>
+                        <ExtendData>extra.bin</ExtendData>
+                      </Extension>
+                    </Extensions>"#,
+            ),
+            (
+                "Doc_0/Pages/Page_0.xml",
+                br#"<Page xmlns="http://www.ofdspec.org/2016"><Content/></Page>"#,
+            ),
+            (
+                "Doc_0/Pages/Page_1.xml",
+                br#"<Page xmlns="http://www.ofdspec.org/2016"><Content/></Page>"#,
+            ),
+            (
+                "Doc_1/Document.xml",
+                br#"<Document xmlns="http://www.ofdspec.org/2016">
+                      <CommonData>
+                        <MaxUnitID>10</MaxUnitID>
+                        <PageArea><PhysicalBox>0 0 50 50</PhysicalBox></PageArea>
+                      </CommonData>
+                      <Pages><Page ID="1" BaseLoc="Pages/Page_0.xml"/></Pages>
+                    </Document>"#,
+            ),
+            (
+                "Doc_1/Pages/Page_0.xml",
+                br#"<Page xmlns="http://www.ofdspec.org/2016"><Content/></Page>"#,
+            ),
+        ];
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default();
+        for (name, data) in entries {
+            writer.start_file(*name, options).unwrap();
+            std::io::Write::write_all(&mut writer, data).unwrap();
+        }
+        let ofd_bytes = writer.finish().unwrap().into_inner();
+        let pkg = parse(ofd_bytes.clone()).unwrap();
+        assert_eq!(pkg.documents.len(), 2);
+        let doc0 = &pkg.documents[0];
+        assert!(doc0.warnings.is_empty(), "warnings: {:?}", doc0.warnings);
+        assert_eq!(doc0.pages.len(), 2);
+        assert_eq!(doc0.versions.len(), 2);
+        assert_eq!(doc0.versions[0].id, "v1");
+        assert_eq!(doc0.versions[0].name.as_deref(), Some("Initial"));
+        assert_eq!(
+            doc0.versions[0].doc_root.as_deref(),
+            Some("Doc_0/Document_v1.xml")
+        );
+        assert!(doc0.versions[1].current);
+
+        assert_eq!(doc0.extensions.len(), 1);
+        assert_eq!(doc0.extensions[0].app_name, "ArchiveTool");
+        assert_eq!(doc0.extensions[0].company.as_deref(), Some("GovCorp"));
+        assert_eq!(doc0.extensions[0].ref_id, 1);
+        assert_eq!(doc0.extensions[0].properties.len(), 1);
+        assert_eq!(doc0.extensions[0].properties[0].name, "Retention");
+        assert_eq!(doc0.extensions[0].properties[0].value, "Permanent");
+        assert_eq!(
+            doc0.extensions[0].extend_data_locs,
+            vec!["Doc_0/Exts/extra.bin"]
+        );
+
+        // Case-insensitive ColorSpace/@Type
+        assert_eq!(doc0.resources.color_spaces[0].kind, ColorSpaceKind::Gray);
+        assert_eq!(doc0.resources.color_spaces[1].kind, ColorSpaceKind::Cmyk);
+
+        // Historical version opens its 1-page Document_v1.xml cleanly
+        let hist = crate::open_version(ofd_bytes, 0, "v1").unwrap();
+        assert_eq!(hist.pages.len(), 1);
+        assert_eq!(hist.versions.len(), 2);
+
+        // Secondary DocBody parsed independently
+        assert_eq!(
+            pkg.documents[1].metadata.title.as_deref(),
+            Some("Secondary")
+        );
+        assert_eq!(pkg.documents[1].pages.len(), 1);
     }
 }

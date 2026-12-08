@@ -90,12 +90,50 @@ export interface PageLinkDto {
   attachId: string | null;
 }
 
+export interface DocBodySummaryDto {
+  index: number;
+  title: string | null;
+  pageCount: number;
+}
+
+export interface DocVersionDto {
+  id: string;
+  index: number;
+  current: boolean;
+  version: string | null;
+  name: string | null;
+  creationDate: string | null;
+  docRoot: string | null;
+  fileCount: number;
+}
+
+export interface ExtensionPropertyDto {
+  name: string;
+  valueType: string | null;
+  value: string;
+}
+
+export interface ExtensionDto {
+  appName: string;
+  company: string | null;
+  appVersion: string | null;
+  date: string | null;
+  refId: number;
+  properties: ExtensionPropertyDto[];
+  extendDataLocs: string[];
+}
+
 export interface DocumentSummary {
   filePath: string;
   fileName: string;
   fileSize: number;
   version: string | null;
   docType: string | null;
+  docIndex: number;
+  documents: DocBodySummaryDto[];
+  activeVersionId: string | null;
+  versions: DocVersionDto[];
+  extensions: ExtensionDto[];
   pageCount: number;
   title: string | null;
   author: string | null;
@@ -222,6 +260,9 @@ export interface SignatureReport {
   sealCryptoStatus: CryptoStatus | null;
   trustStatus: TrustStatus;
   trustDetail: string | null;
+  sealCertAuthorized: boolean | null;
+  validityWarnings: string[];
+  uncoveredFiles: string[];
   signerCert: CertificateInfo | null;
   sealInfo: SealMetadata | null;
   references: ReferenceReport[];
@@ -336,6 +377,30 @@ export async function openLaunchDocument() {
   return invoke<DocumentSummary | null>("open_launch_document");
 }
 
+export async function selectDocumentView(
+  docIndex: number,
+  versionId: string | null,
+) {
+  return invoke<DocumentSummary>("select_document_view", {
+    docIndex,
+    versionId,
+  });
+}
+
+export async function chooseTrustAnchorFiles() {
+  const selected = await open({
+    multiple: true,
+    directory: false,
+    filters: [
+      { name: "X.509 根证书", extensions: ["pem", "crt", "cer", "der"] },
+    ],
+  });
+  if (Array.isArray(selected)) {
+    return selected.filter((p): p is string => typeof p === "string");
+  }
+  return typeof selected === "string" ? [selected] : [];
+}
+
 export async function closeDocument() {
   return invoke<void>("close_document");
 }
@@ -360,15 +425,22 @@ export async function searchDocumentText(
   return invoke<SearchHitDto[]>("search_document", { query, caseSensitive });
 }
 
-export async function verifyDocument() {
-  return invoke<SignatureReport[]>("verify_document");
+export async function verifyDocument(caPaths?: string[]) {
+  return invoke<SignatureReport[]>("verify_document", {
+    caPaths: caPaths && caPaths.length > 0 ? caPaths : null,
+  });
 }
 
 export async function exportVerificationReport(
   path: string,
   format: "pdf" | "json",
+  caPaths?: string[],
 ) {
-  return invoke<ExportResult>("export_verification_report", { path, format });
+  return invoke<ExportResult>("export_verification_report", {
+    path,
+    format,
+    caPaths: caPaths && caPaths.length > 0 ? caPaths : null,
+  });
 }
 
 export async function chooseExportDestination(

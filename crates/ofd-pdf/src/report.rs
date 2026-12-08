@@ -77,6 +77,9 @@ struct JsonSignature<'a> {
     signer_not_before: Option<&'a str>,
     signer_not_after: Option<&'a str>,
     seal_name: Option<&'a str>,
+    seal_cert_authorized: Option<bool>,
+    validity_warnings: &'a [String],
+    uncovered_files: &'a [String],
     protected_file_count: usize,
 }
 
@@ -119,6 +122,9 @@ pub fn export_verification_report_json<W: Write>(
                 signer_not_before: r.signer_cert.as_ref().map(|c| c.not_before.as_str()),
                 signer_not_after: r.signer_cert.as_ref().map(|c| c.not_after.as_str()),
                 seal_name: r.seal_info.as_ref().and_then(|s| s.name.as_deref()),
+                seal_cert_authorized: r.seal_cert_authorized,
+                validity_warnings: &r.validity_warnings,
+                uncovered_files: &r.uncovered_files,
                 protected_file_count: r.references.len(),
             })
             .collect(),

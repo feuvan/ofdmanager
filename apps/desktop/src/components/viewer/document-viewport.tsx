@@ -97,11 +97,12 @@ export function DocumentViewport() {
       return;
     }
 
+    const viewKey = `${document.filePath}#${document.docIndex}@${document.activeVersionId ?? "latest"}`;
     if (
-      sourceDocumentRef.current !== document.filePath ||
+      sourceDocumentRef.current !== viewKey ||
       sourcePageRef.current !== pageIndex
     ) {
-      sourceDocumentRef.current = document.filePath;
+      sourceDocumentRef.current = viewKey;
       sourcePageRef.current = pageIndex;
       if (sourceRef.current) {
         URL.revokeObjectURL(sourceRef.current);
@@ -223,7 +224,7 @@ export function DocumentViewport() {
 
           {/* 1:1 selectable text & search highlight overlay */}
           <TextLayer
-            filePath={document.filePath}
+            filePath={`${document.filePath}#${document.docIndex}@${document.activeVersionId ?? "latest"}`}
             pageIndex={pageIndex}
             widthMm={page.widthMm}
             heightMm={page.heightMm}

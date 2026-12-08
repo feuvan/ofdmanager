@@ -39,3 +39,14 @@ pub fn open(bytes: Vec<u8>) -> Result<OfdPackage> {
 pub fn open_with_limits(bytes: Vec<u8>, limits: container::ContainerLimits) -> Result<OfdPackage> {
     parser::parse_with_limits(bytes, limits)
 }
+
+/// Open a specific historical version (GB/T 33190 Ch 19 `DocBody/Versions`)
+/// of document `doc_index` from raw package bytes.
+pub fn open_version(bytes: Vec<u8>, doc_index: usize, version_id: &str) -> Result<Document> {
+    parser::parse_version_with_limits(
+        bytes,
+        doc_index,
+        version_id,
+        container::ContainerLimits::default(),
+    )
+}

@@ -32,10 +32,16 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Inspect OFD metadata, page sizes, fonts, signatures, and parse warnings
+    /// Inspect OFD metadata, page sizes, fonts, signatures, versions, extensions, and parse warnings
     Info {
         /// Path to the input .ofd file
         input: PathBuf,
+        /// 0-based DocBody document index (default 0)
+        #[arg(long, default_value_t = 0)]
+        doc: usize,
+        /// Optional historical version ID from DocBody/Versions (GB/T 33190 Ch 19)
+        #[arg(long)]
+        version: Option<String>,
         /// Emit machine-readable JSON
         #[arg(long)]
         json: bool,
@@ -44,6 +50,12 @@ enum Commands {
     Text {
         /// Path to the input .ofd file
         input: PathBuf,
+        /// 0-based DocBody document index (default 0)
+        #[arg(long, default_value_t = 0)]
+        doc: usize,
+        /// Optional historical version ID from DocBody/Versions
+        #[arg(long)]
+        version: Option<String>,
         /// Optional 0-based page index (omit for all pages)
         #[arg(long)]
         page: Option<usize>,
@@ -57,6 +69,12 @@ enum Commands {
         input: PathBuf,
         /// Path to the output .png file
         output: PathBuf,
+        /// 0-based DocBody document index (default 0)
+        #[arg(long, default_value_t = 0)]
+        doc: usize,
+        /// Optional historical version ID from DocBody/Versions
+        #[arg(long)]
+        version: Option<String>,
         /// Rasterization DPI (default 144)
         #[arg(long, default_value_t = 144.0)]
         dpi: f32,
@@ -69,6 +87,9 @@ enum Commands {
         /// Optional non-standard text stem darkening factor (default 0.0)
         #[arg(long, default_value_t = ofd_core::render::DEFAULT_STEM_DARKENING)]
         stem: f32,
+        /// Render in print mode (exclude annotations marked Print="false")
+        #[arg(long)]
+        for_print: bool,
         /// Fail on parse warnings or missing resources
         #[arg(long)]
         strict: bool,
@@ -79,6 +100,12 @@ enum Commands {
         input: PathBuf,
         /// Path to the output .pdf file
         output: PathBuf,
+        /// 0-based DocBody document index (default 0)
+        #[arg(long, default_value_t = 0)]
+        doc: usize,
+        /// Optional historical version ID from DocBody/Versions
+        #[arg(long)]
+        version: Option<String>,
         /// Rasterization DPI (72..=600, default 300)
         #[arg(long, default_value_t = 300.0)]
         dpi: f32,
@@ -96,6 +123,9 @@ enum Commands {
     Verify {
         /// Path to the input .ofd file
         input: PathBuf,
+        /// Optional trusted CA certificate file(s) in PEM or DER format (repeatable)
+        #[arg(long = "ca")]
+        ca_files: Vec<PathBuf>,
         /// Emit machine-readable JSON
         #[arg(long)]
         json: bool,
@@ -108,30 +138,67 @@ enum Commands {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
-        Commands::Info { input, json } => cmd_info(&input, json),
-        Commands::Text { input, page, json } => cmd_text(&input, page, json),
+        Commands::Info {
+            input,
+            doc,
+            version,
+            json,
+        } => cmd_info(&input, doc, version.as_deref(), json),
+        Commands::Text {
+            input,
+            doc,
+            version,
+            page,
+            json,
+        } => cmd_text(&input, doc, version.as_deref(), page, json),
         Commands::Render {
             input,
             output,
+            doc,
+            version,
             dpi,
             page,
             region,
             stem,
+            for_print,
             strict,
-        } => cmd_render(&input, &output, dpi, page, region.as_deref(), stem, strict),
+        } => cmd_render(
+            &input,
+            &output,
+            doc,
+            version.as_deref(),
+            dpi,
+            page,
+            region.as_deref(),
+            stem,
+            for_print,
+            strict,
+        ),
         Commands::Convert {
             input,
             output,
+            doc,
+            version,
             dpi,
             quality,
             pages,
             image_only,
-        } => cmd_convert(&input, &output, dpi, quality, pages.as_deref(), image_only),
+        } => cmd_convert(
+            &input,
+            &output,
+            doc,
+            version.as_deref(),
+            dpi,
+            quality,
+            pages.as_deref(),
+            image_only,
+        ),
         Commands::Verify {
             input,
+            ca_files,
             json,
             report,
-        } => cmd_verify(&input, json, report.as_deref()),
+        } => cmd_verify(&input, &ca_files, json, report.as_deref()),
     };
 
     match result {
@@ -149,6 +216,9 @@ struct InfoJson {
     file: String,
     version: Option<String>,
     doc_type: Option<String>,
+    document_count: usize,
+    doc_index: usize,
+    selected_version: Option<String>,
     page_count: usize,
     title: Option<String>,
     author: Option<String>,
@@ -164,12 +234,40 @@ struct InfoJson {
     annotation_count: usize,
     attachment_count: usize,
     custom_tag_count: usize,
+    extension_count: usize,
+    version_count: usize,
     attachments: Vec<AttachmentInfoJson>,
     custom_tags: Vec<CustomTagInfoJson>,
+    extensions: Vec<ExtensionInfoJson>,
+    versions: Vec<VersionInfoJson>,
     permissions: Option<PermissionsInfoJson>,
     v_preferences: Option<VPreferencesInfoJson>,
     warnings: Vec<String>,
     fonts: Vec<FontInfoJson>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ExtensionInfoJson {
+    app_name: String,
+    company: Option<String>,
+    app_version: Option<String>,
+    date: Option<String>,
+    ref_id: u64,
+    property_count: usize,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct VersionInfoJson {
+    id: String,
+    index: i32,
+    current: bool,
+    version: Option<String>,
+    name: Option<String>,
+    creation_date: Option<String>,
+    doc_root: Option<String>,
+    file_count: usize,
 }
 
 #[derive(Serialize)]
@@ -228,15 +326,57 @@ struct FontInfoJson {
     resolution: String,
 }
 
-fn cmd_info(input: &Path, json: bool) -> Result<ExitCode, Box<dyn std::error::Error>> {
-    let bytes = read_ofd(input)?;
-    let pkg = ofd_core::open(bytes)?;
-    let doc = pkg
-        .documents
-        .first()
-        .ok_or("OFD package contains no documents")?;
+struct SelectedDocument {
+    version: Option<String>,
+    doc_type: Option<String>,
+    document_count: usize,
+    doc: ofd_core::Document,
+}
 
-    let fallback = load_fallback_fonts(doc);
+fn load_selected_document(
+    bytes: Vec<u8>,
+    doc_index: usize,
+    version_id: Option<&str>,
+) -> Result<SelectedDocument, Box<dyn std::error::Error>> {
+    let pkg = ofd_core::open(bytes.clone())?;
+    let document_count = pkg.documents.len();
+    let version = pkg.version;
+    let doc_type = pkg.doc_type;
+    if let Some(vid) = version_id {
+        let doc = ofd_core::open_version(bytes, doc_index, vid)?;
+        return Ok(SelectedDocument {
+            version,
+            doc_type,
+            document_count,
+            doc,
+        });
+    }
+    let doc = pkg.documents.into_iter().nth(doc_index).ok_or_else(|| {
+        format!("OFD package has {document_count} document(s); index {doc_index} is out of range")
+    })?;
+    Ok(SelectedDocument {
+        version,
+        doc_type,
+        document_count,
+        doc,
+    })
+}
+
+fn cmd_info(
+    input: &Path,
+    doc_index: usize,
+    version_id: Option<&str>,
+    json: bool,
+) -> Result<ExitCode, Box<dyn std::error::Error>> {
+    let bytes = read_ofd(input)?;
+    let SelectedDocument {
+        version: pkg_version,
+        doc_type,
+        document_count,
+        doc,
+    } = load_selected_document(bytes, doc_index, version_id)?;
+
+    let fallback = load_fallback_fonts(&doc);
     let mut resolver = ofd_core::fonts::FontResolver::with_bundled(&doc.resources.fonts, &fallback);
     let font_infos: Vec<FontInfoJson> = resolver
         .inspect_fonts(&doc.resources.fonts)
@@ -258,8 +398,11 @@ fn cmd_info(input: &Path, json: bool) -> Result<ExitCode, Box<dyn std::error::Er
     if json {
         let payload = InfoJson {
             file: input.display().to_string(),
-            version: pkg.version,
-            doc_type: pkg.doc_type,
+            version: pkg_version,
+            doc_type,
+            document_count,
+            doc_index,
+            selected_version: version_id.map(str::to_string),
             page_count: doc.pages.len(),
             title: doc.metadata.title.clone(),
             author: doc.metadata.author.clone(),
@@ -275,6 +418,8 @@ fn cmd_info(input: &Path, json: bool) -> Result<ExitCode, Box<dyn std::error::Er
             annotation_count: doc.annotations.len(),
             attachment_count: doc.attachments.len(),
             custom_tag_count: doc.custom_tags.len(),
+            extension_count: doc.extensions.len(),
+            version_count: doc.versions.len(),
             attachments: doc
                 .attachments
                 .iter()
@@ -295,6 +440,32 @@ fn cmd_info(input: &Path, json: bool) -> Result<ExitCode, Box<dyn std::error::Er
                     namespace: t.namespace.clone(),
                     schema_loc: t.schema_loc.clone(),
                     file_loc: t.file_loc.clone(),
+                })
+                .collect(),
+            extensions: doc
+                .extensions
+                .iter()
+                .map(|e| ExtensionInfoJson {
+                    app_name: e.app_name.clone(),
+                    company: e.company.clone(),
+                    app_version: e.app_version.clone(),
+                    date: e.date.clone(),
+                    ref_id: e.ref_id,
+                    property_count: e.properties.len(),
+                })
+                .collect(),
+            versions: doc
+                .versions
+                .iter()
+                .map(|v| VersionInfoJson {
+                    id: v.id.clone(),
+                    index: v.index,
+                    current: v.current,
+                    version: v.version.clone(),
+                    name: v.name.clone(),
+                    creation_date: v.creation_date.clone(),
+                    doc_root: v.doc_root.clone(),
+                    file_count: v.file_list.len(),
                 })
                 .collect(),
             permissions: doc.permissions.as_ref().map(|p| PermissionsInfoJson {
@@ -326,9 +497,14 @@ fn cmd_info(input: &Path, json: bool) -> Result<ExitCode, Box<dyn std::error::Er
     } else {
         println!("File:        {}", input.display());
         println!(
-            "Format:      {} {}",
-            pkg.doc_type.as_deref().unwrap_or("OFD"),
-            pkg.version.as_deref().unwrap_or("")
+            "Format:      {} {} (Documents: {}, showing #{}{})",
+            doc_type.as_deref().unwrap_or("OFD"),
+            pkg_version.as_deref().unwrap_or(""),
+            document_count,
+            doc_index,
+            version_id
+                .map(|v| format!(", version={v}"))
+                .unwrap_or_default()
         );
         println!("Pages:       {}", doc.pages.len());
         if let Some(t) = &doc.metadata.title {
@@ -364,13 +540,24 @@ fn cmd_info(input: &Path, json: bool) -> Result<ExitCode, Box<dyn std::error::Er
             );
         }
         println!(
-            "Signatures:  {} (Seals: {}, Annotations: {}, Attachments: {}, CustomTags: {})",
+            "Signatures:  {} (Seals: {}, Annotations: {}, Attachments: {}, CustomTags: {}, Extensions: {}, Versions: {})",
             doc.signatures.len(),
             doc.seals.len(),
             doc.annotations.len(),
             doc.attachments.len(),
-            doc.custom_tags.len()
+            doc.custom_tags.len(),
+            doc.extensions.len(),
+            doc.versions.len()
         );
+        if !doc.versions.is_empty() {
+            println!("Versions ({}):", doc.versions.len());
+            for v in &doc.versions {
+                println!(
+                    "  [{}] index={} current={} name={:?} date={:?} root={:?}",
+                    v.id, v.index, v.current, v.name, v.creation_date, v.doc_root
+                );
+            }
+        }
         if !doc.attachments.is_empty() {
             println!("Attachments ({}):", doc.attachments.len());
             for a in &doc.attachments {
@@ -388,6 +575,18 @@ fn cmd_info(input: &Path, json: bool) -> Result<ExitCode, Box<dyn std::error::Er
             println!("CustomTags ({}):", doc.custom_tags.len());
             for t in &doc.custom_tags {
                 println!("  ns={:?} loc={}", t.namespace, t.file_loc);
+            }
+        }
+        if !doc.extensions.is_empty() {
+            println!("Extensions ({}):", doc.extensions.len());
+            for e in &doc.extensions {
+                println!(
+                    "  app={} ref_id={} props={} date={:?}",
+                    e.app_name,
+                    e.ref_id,
+                    e.properties.len(),
+                    e.date
+                );
             }
         }
         println!("Fonts ({}):", font_infos.len());
@@ -427,19 +626,17 @@ struct LineJson {
 
 fn cmd_text(
     input: &Path,
+    doc_index: usize,
+    version_id: Option<&str>,
     page: Option<usize>,
     json: bool,
 ) -> Result<ExitCode, Box<dyn std::error::Error>> {
     let bytes = read_ofd(input)?;
-    let pkg = ofd_core::open(bytes)?;
-    let doc = pkg
-        .documents
-        .first()
-        .ok_or("OFD package contains no documents")?;
+    let doc = load_selected_document(bytes, doc_index, version_id)?.doc;
 
     let pages = match page {
-        Some(idx) => vec![ofd_core::text::extract_page_text(doc, idx)?],
-        None => ofd_core::text::extract_document_text(doc)?,
+        Some(idx) => vec![ofd_core::text::extract_page_text(&doc, idx)?],
+        None => ofd_core::text::extract_document_text(&doc)?,
     };
 
     if json {
@@ -479,13 +676,17 @@ fn cmd_text(
     Ok(ExitCode::SUCCESS)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cmd_render(
     input: &Path,
     output: &Path,
+    doc_index: usize,
+    version_id: Option<&str>,
     dpi: f32,
     page_index: usize,
     region: Option<&str>,
     stem: f32,
+    for_print: bool,
     strict: bool,
 ) -> Result<ExitCode, Box<dyn std::error::Error>> {
     if !dpi.is_finite() || dpi <= 0.0 {
@@ -503,11 +704,7 @@ fn cmd_render(
         .transpose()?;
 
     let bytes = read_ofd(input)?;
-    let pkg = ofd_core::open(bytes)?;
-    let doc = pkg
-        .documents
-        .first()
-        .ok_or("OFD package contains no documents")?;
+    let doc = load_selected_document(bytes, doc_index, version_id)?.doc;
 
     if !doc.warnings.is_empty() {
         for w in &doc.warnings {
@@ -519,12 +716,13 @@ fn cmd_render(
     }
 
     let opts = ofd_core::render::RenderOptions {
-        fallback_fonts: load_fallback_fonts(doc),
+        fallback_fonts: load_fallback_fonts(&doc),
         text_stem_darkening: stem,
+        for_print,
         strict,
         ..Default::default()
     };
-    let bmp = ofd_core::render::render_page_with(doc, page_index, dpi, &opts)?;
+    let bmp = ofd_core::render::render_page_with(&doc, page_index, dpi, &opts)?;
 
     let (rgba, w, h) = match parsed_region {
         Some((x, y, rw, rh)) if x < bmp.width && y < bmp.height => {
@@ -539,26 +737,25 @@ fn cmd_render(
     Ok(ExitCode::SUCCESS)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cmd_convert(
     input: &Path,
     output: &Path,
+    doc_index: usize,
+    version_id: Option<&str>,
     dpi: f32,
     quality: u8,
     pages_spec: Option<&str>,
     image_only: bool,
 ) -> Result<ExitCode, Box<dyn std::error::Error>> {
     let bytes = read_ofd(input)?;
-    let pkg = ofd_core::open(bytes)?;
-    let doc = pkg
-        .documents
-        .first()
-        .ok_or("OFD package contains no documents")?;
+    let doc = load_selected_document(bytes, doc_index, version_id)?.doc;
 
     let page_indices = match pages_spec {
         Some(spec) => Some(parse_page_range(spec, doc.pages.len())?),
         None => None,
     };
-    let fallback_fonts = load_fallback_fonts(doc);
+    let fallback_fonts = load_fallback_fonts(&doc);
     let text_layer_font = pick_ofl_or_first_font(&fallback_fonts);
     let opts = PdfExportOptions {
         dpi,
@@ -577,7 +774,7 @@ fn cmd_convert(
 
     let file = File::create(output)?;
     let mut writer = BufWriter::new(file);
-    let summary = export_pdf(doc, &opts, &mut writer, None, |p| {
+    let summary = export_pdf(&doc, &opts, &mut writer, None, |p| {
         eprint!("\rrendering page {}/{}...", p.current, p.total);
     })?;
     eprintln!();
@@ -598,10 +795,26 @@ fn cmd_convert(
 
 fn cmd_verify(
     input: &Path,
+    ca_files: &[PathBuf],
     json: bool,
     report_pdf: Option<&Path>,
 ) -> Result<ExitCode, Box<dyn std::error::Error>> {
     let bytes = read_ofd(input)?;
+    let mut trust_anchors = Vec::new();
+    for ca_path in ca_files {
+        let raw = std::fs::read(ca_path)
+            .map_err(|e| format!("failed to read CA file {}: {e}", ca_path.display()))?;
+        let parsed = ofd_core::sign::parse_trust_anchors_pem_or_der(&raw);
+        if parsed.is_empty() {
+            return Err(format!(
+                "CA file {} contains no valid PEM/DER X.509 certificates",
+                ca_path.display()
+            )
+            .into());
+        }
+        trust_anchors.extend(parsed);
+    }
+
     let pkg = ofd_core::open(bytes.clone())?;
     if pkg.documents.is_empty() {
         return Err("OFD package contains no documents".into());
@@ -621,7 +834,14 @@ fn cmd_verify(
         .iter()
         .flat_map(|document| document.signatures.iter().cloned())
         .collect();
-    let reports = ofd_core::sign::verify(bytes.clone(), &signatures)?;
+    let reports = ofd_core::sign::verify_with_options(
+        bytes.clone(),
+        &signatures,
+        ofd_core::sign::VerifyOptions {
+            trust_anchors,
+            ..Default::default()
+        },
+    )?;
 
     let file_name = input
         .file_name()
@@ -689,6 +909,27 @@ fn cmd_verify(
             }
             if let Some(sc) = &r.seal_crypto_status {
                 println!("  seal maker:    {sc:?}");
+            }
+            if let Some(auth) = r.seal_cert_authorized {
+                println!(
+                    "  seal certList: {}",
+                    if auth { "AUTHORIZED" } else { "NOT AUTHORIZED" }
+                );
+            }
+            for w in &r.validity_warnings {
+                println!("  validity warn: {w}");
+            }
+            if !r.uncovered_files.is_empty() {
+                println!(
+                    "  uncovered ({}): {}",
+                    r.uncovered_files.len(),
+                    r.uncovered_files
+                        .iter()
+                        .take(5)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
             }
             if let Some(cert) = &r.signer_cert {
                 println!(
