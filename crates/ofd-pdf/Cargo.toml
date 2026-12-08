@@ -1,0 +1,19 @@
+[package]
+name = "ofd-pdf"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Streaming searchable PDF and verification report generator for OFD documents."
+
+[dependencies]
+ofd-core = { path = "../ofd-core" }
+pdf-writer.workspace = true
+subsetter.workspace = true
+flate2.workspace = true
+image.workspace = true
+ttf-parser.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sm3.workspace = true
+sha2.workspace = true
+thiserror.workspace = true

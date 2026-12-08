@@ -16,10 +16,9 @@ dist
 # Tauri
 apps/desktop/src-tauri/gen
 
-# Bundled fallback fonts (Microsoft core fonts; fetched via scripts/fetch-fonts.sh,
-# not redistributed in-repo for size/licensing reasons)
-crates/ofd-core/assets/fonts/*.ttf
-crates/ofd-core/assets/fonts/*.TTF
+# Bundled SIL OFL 1.1 fallback fonts (fetched via scripts/fetch-fonts.sh,
+# not committed to git due to binary size)
+crates/ofd-core/assets/fonts/*
 
 # OS
 .DS_Store

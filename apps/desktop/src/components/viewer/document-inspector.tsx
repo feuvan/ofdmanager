@@ -1,21 +1,32 @@
+import { useState } from "react";
 import {
   BadgeCheck,
+  ChevronDown,
+  ChevronRight,
   CircleAlert,
+  Copy,
+  FileDown,
   FileWarning,
   Fingerprint,
+  Info,
   LoaderCircle,
+  ShieldAlert,
   ShieldCheck,
   ShieldQuestion,
+  Type,
   UserRound,
 } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
-import {
-  formatFileSize,
-  formatPageSize,
-} from "@/lib/utils";
+import type {
+  CryptoStatus,
+  DigestStatus,
+  SignatureReport,
+  TrustStatus,
+} from "@/lib/tauri";
+import { formatFileSize, formatPageSize } from "@/lib/utils";
 import { useViewerStore } from "@/stores/viewer-store";
 
 function Property({
@@ -40,14 +51,242 @@ function Property({
   );
 }
 
-type BadgeVariant = "success" | "destructive";
+function formatSignatureType(fmt: SignatureReport["format"]) {
+  switch (fmt) {
+    case "sesV4":
+      return "GB/T 38540 SES v4";
+    case "sesV1":
+      return "GM/T 0031 SES v1";
+    case "cms":
+      return "GM/T 0010 CMS";
+    default:
+      return "未知格式";
+  }
+}
+
+function cryptoStatusLabel(status: CryptoStatus, detail: string | null) {
+  switch (status) {
+    case "verified":
+      return "SM2 数学验签通过";
+    case "dataHashMismatch":
+      return "Signature.xml 摘要不匹配";
+    case "signatureInvalid":
+      return "密码学签名无效";
+    case "unsupportedAlgorithm":
+      return `暂不支持算法${detail ? ` (${detail})` : ""}`;
+    case "missingSignedValue":
+      return "缺少 SignedValue 数据";
+    case "malformedSignedValue":
+      return `签名结构无法解析${detail ? `：${detail}` : ""}`;
+  }
+}
+
+function trustStatusLabel(status: TrustStatus) {
+  switch (status) {
+    case "trusted":
+      return "已通过可信 CA 根证书验证";
+    case "untrustedNoAnchor":
+      return "未核验 CA 信任链（仅本地数学验签）";
+    case "certInvalid":
+      return "证书格式无效";
+    case "noCertificate":
+      return "未附带签名者证书";
+  }
+}
+
+function digestStatusLabel(status: DigestStatus) {
+  switch (status) {
+    case "ok":
+      return "一致";
+    case "mismatch":
+      return "已篡改";
+    case "fileMissing":
+      return "缺失";
+    case "resourceLimit":
+      return "超限";
+    case "readError":
+      return "读取错误";
+    case "unsupportedMethod":
+      return "不支持算法";
+    case "badCheckValue":
+      return "格式无效";
+  }
+}
+
+function SignatureCard({ report }: { report: SignatureReport }) {
+  const [expanded, setExpanded] = useState(false);
+
+  const mathOk = report.integrityOk && report.cryptoStatus === "verified";
+  const badgeVariant: "success" | "warning" | "destructive" = !mathOk
+    ? "destructive"
+    : report.trustStatus === "trusted"
+      ? "success"
+      : "warning";
+
+  const badgeLabel = !report.integrityOk
+    ? "文件已修改"
+    : report.cryptoStatus !== "verified"
+      ? "验签失败"
+      : report.trustStatus === "trusted"
+        ? "有效且可信"
+        : "数学有效";
+
+  return (
+    <div className="rounded-xl border border-border/70 bg-muted/25 p-3">
+      <div className="flex items-start justify-between gap-2">
+        <div className="min-w-0">
+          <p className="truncate text-xs font-medium">
+            {report.signerCert?.subjectCn ??
+              report.sealInfo?.name ??
+              report.provider ??
+              `签名 ${report.id}`}
+          </p>
+          <p className="mt-0.5 text-[11px] text-muted-foreground">
+            {formatSignatureType(report.format)} · {report.references.length}{" "}
+            个受保护文件
+          </p>
+        </div>
+        <Badge variant={badgeVariant}>{badgeLabel}</Badge>
+      </div>
+
+      {/* Four-layer concise breakdown */}
+      <dl className="mt-2.5 space-y-1 border-t border-border/60 pt-2 text-[11px]">
+        <div className="flex justify-between gap-2">
+          <dt className="text-muted-foreground">① 文件摘要</dt>
+          <dd className={report.integrityOk ? "text-emerald-600" : "text-destructive"}>
+            {report.integrityOk ? "全部一致" : "检测到改动"}
+          </dd>
+        </div>
+        <div className="flex justify-between gap-2">
+          <dt className="text-muted-foreground">② 数学验签</dt>
+          <dd
+            className={
+              report.cryptoStatus === "verified"
+                ? "text-emerald-600"
+                : "text-destructive"
+            }
+          >
+            {cryptoStatusLabel(report.cryptoStatus, report.cryptoDetail)}
+          </dd>
+        </div>
+        {report.sealCryptoStatus && (
+          <div className="flex justify-between gap-2">
+            <dt className="text-muted-foreground">③ 印章签发</dt>
+            <dd
+              className={
+                report.sealCryptoStatus === "verified"
+                  ? "text-emerald-600"
+                  : "text-amber-600"
+              }
+            >
+              {report.sealCryptoStatus === "verified"
+                ? "制章签名通过"
+                : "制章签名异常"}
+            </dd>
+          </div>
+        )}
+        <div className="flex justify-between gap-2">
+          <dt className="text-muted-foreground">④ 信任链</dt>
+          <dd className="text-right text-amber-600 dark:text-amber-400">
+            {report.trustStatus === "trusted" ? "CA 可信" : "未核验 CA"}
+          </dd>
+        </div>
+      </dl>
+
+      <button
+        type="button"
+        onClick={() => setExpanded((v) => !v)}
+        className="mt-2 flex w-full items-center gap-1 text-[11px] font-medium text-primary hover:underline"
+      >
+        {expanded ? (
+          <ChevronDown className="size-3.5" />
+        ) : (
+          <ChevronRight className="size-3.5" />
+        )}
+        {expanded ? "收起证书与文件明细" : "查看证书与文件明细"}
+      </button>
+
+      {expanded && (
+        <div className="mt-2 space-y-2 border-t border-border/60 pt-2 text-[11px]">
+          {report.signatureDateTime && (
+            <div>
+              <span className="text-muted-foreground">签名时间：</span>
+              <span className="font-mono">{report.signatureDateTime}</span>
+            </div>
+          )}
+          {report.provider && (
+            <div>
+              <span className="text-muted-foreground">签章组件：</span>
+              <span>{report.provider}</span>
+            </div>
+          )}
+          {report.signerCert && (
+            <div className="space-y-0.5 rounded-lg bg-background/70 p-2">
+              <p className="font-medium">签名者证书</p>
+              <p className="text-muted-foreground">
+                主体：{report.signerCert.subjectCn ?? "-"}
+                {report.signerCert.subjectOrg
+                  ? ` (${report.signerCert.subjectOrg})`
+                  : ""}
+              </p>
+              <p className="text-muted-foreground">
+                签发：{report.signerCert.issuerCn ?? "-"}
+              </p>
+              <p className="text-muted-foreground">
+                算法：{report.signerCert.publicKeyAlg}
+              </p>
+              <p className="text-muted-foreground">
+                有效：{report.signerCert.notBefore} ~{" "}
+                {report.signerCert.notAfter}
+              </p>
+              <p className="truncate font-mono text-[10px] text-muted-foreground">
+                序列号：{report.signerCert.serialHex}
+              </p>
+            </div>
+          )}
+          <div>
+            <p className="mb-1 font-medium text-muted-foreground">
+              受保护文件 ({report.references.length})
+            </p>
+            <ul className="max-h-36 space-y-1 overflow-y-auto rounded-lg bg-background/70 p-2 font-mono text-[10px]">
+              {report.references.map((rf) => (
+                <li
+                  key={`${rf.fileRef}-${rf.method}`}
+                  className="flex items-center justify-between gap-2"
+                >
+                  <span className="truncate" title={rf.fileRef}>
+                    {rf.fileRef}
+                  </span>
+                  <span
+                    className={
+                      rf.status === "ok"
+                        ? "shrink-0 text-emerald-600"
+                        : "shrink-0 text-destructive"
+                    }
+                  >
+                    {rf.method} · {digestStatusLabel(rf.status)}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          </div>
+          <p className="text-[10px] leading-4 text-muted-foreground">
+            {trustStatusLabel(report.trustStatus)}
+          </p>
+        </div>
+      )}
+    </div>
+  );
+}
 
 function VerificationSummary() {
   const verification = useViewerStore((state) => state.verification);
   const verifying = useViewerStore((state) => state.verifying);
   const verify = useViewerStore((state) => state.verify);
+  const exportReport = useViewerStore((state) => state.exportReport);
   const signatureCount =
     useViewerStore((state) => state.document?.signatureCount) ?? 0;
+  const sealCount = useViewerStore((state) => state.document?.sealCount) ?? 0;
 
   if (signatureCount === 0) {
     return (
@@ -57,7 +296,9 @@ function VerificationSummary() {
           未发现数字签名
         </div>
         <p className="mt-2 text-[11px] leading-5 text-muted-foreground">
-          文档中没有可供完整性检查的签名信息。
+          {sealCount > 0
+            ? `检测到 ${sealCount} 枚电子印章外观，但文档不包含可供校验的数字签名记录。`
+            : "文档中没有可供核验的数字签名信息。"}
         </p>
       </div>
     );
@@ -65,18 +306,19 @@ function VerificationSummary() {
 
   if (!verification) {
     return (
-      <div className="rounded-xl border border-primary/15 bg-primary/[0.045] p-3.5">
+      <div className="rounded-xl border border-border/80 bg-muted/30 p-3.5">
         <div className="flex items-center gap-2 text-xs font-medium">
-          <ShieldCheck className="size-4 text-primary" />
-          检测到 {signatureCount} 个签名
+          <ShieldCheck className="size-4 text-muted-foreground" />
+          检测到 {signatureCount} 个签名（尚未校验）
         </div>
         <p className="mt-2 text-[11px] leading-5 text-muted-foreground">
-          可检查签名覆盖文件的摘要是否与文档内容一致。
+          可本地核验受保护文件摘要、Signature.xml 绑定与 SM2
+          密码学签名，并解析签名者证书信息。
         </p>
         <Button
           variant="outline"
           size="sm"
-          onClick={verify}
+          onClick={() => void verify()}
           disabled={verifying}
           className="mt-3 w-full bg-background"
         >
@@ -85,48 +327,55 @@ function VerificationSummary() {
           ) : (
             <Fingerprint />
           )}
-          {verifying ? "正在检查" : "检查完整性"}
+          {verifying ? "正在验签..." : "开始本地验签"}
         </Button>
       </div>
     );
   }
 
   return (
-    <div className="space-y-2">
-      {verification.map((report) => {
-        const variant: BadgeVariant = report.integrityOk
-          ? "success"
-          : "destructive";
-        return (
-          <div
-            key={report.id}
-            className="rounded-xl border border-border/70 bg-muted/25 p-3"
-          >
-            <div className="flex items-start justify-between gap-2">
-              <div className="min-w-0">
-                <p className="truncate text-xs font-medium">
-                  {report.provider ?? `签名 ${report.id}`}
-                </p>
-                <p className="mt-1 text-[10px] text-muted-foreground">
-                  {report.references.length} 个受保护文件
-                </p>
-              </div>
-              <Badge variant={variant}>
-                {report.integrityOk ? "完整" : "异常"}
-              </Badge>
-            </div>
-          </div>
-        );
-      })}
+    <div className="space-y-2.5">
+      {verification.map((report) => (
+        <SignatureCard key={report.id} report={report} />
+      ))}
+
+      <div className="flex items-start gap-1.5 rounded-lg border border-amber-500/25 bg-amber-500/[0.06] p-2 text-[11px] leading-4 text-muted-foreground">
+        <ShieldAlert className="mt-0.5 size-3.5 shrink-0 text-amber-600" />
+        <span>
+          本地数学验签不替代官方 CA 信任链或税务查验平台，归档请保留原始 OFD。
+        </span>
+      </div>
+
+      <div className="grid grid-cols-2 gap-1.5">
+        <Button
+          variant="outline"
+          size="sm"
+          onClick={() => void exportReport("pdf")}
+          className="bg-background text-xs"
+        >
+          <FileDown />
+          验签报告 PDF
+        </Button>
+        <Button
+          variant="outline"
+          size="sm"
+          onClick={() => void exportReport("json")}
+          className="bg-background text-xs"
+        >
+          <FileDown />
+          JSON 报告
+        </Button>
+      </div>
+
       <Button
         variant="ghost"
         size="sm"
-        onClick={verify}
+        onClick={() => void verify()}
         disabled={verifying}
         className="w-full"
       >
         {verifying && <LoaderCircle className="animate-spin" />}
-        重新检查
+        重新验签
       </Button>
     </div>
   );
@@ -135,19 +384,33 @@ function VerificationSummary() {
 export function DocumentInspector() {
   const document = useViewerStore((state) => state.document);
   const pageIndex = useViewerStore((state) => state.pageIndex);
+  const [showAllWarnings, setShowAllWarnings] = useState(false);
+  const [copiedWarnings, setCopiedWarnings] = useState(false);
 
   if (!document) {
     return null;
   }
 
   const page = document.pages[pageIndex];
+  const visibleWarnings = showAllWarnings
+    ? document.warnings
+    : document.warnings.slice(0, 5);
+
+  const handleCopyWarnings = () => {
+    void navigator.clipboard
+      ?.writeText(document.warnings.join("\n"))
+      .then(() => {
+        setCopiedWarnings(true);
+        window.setTimeout(() => setCopiedWarnings(false), 1800);
+      });
+  };
 
   return (
-    <aside className="flex min-h-0 w-[276px] shrink-0 flex-col border-l border-border/80 bg-sidebar">
+    <aside className="flex min-h-0 w-[292px] shrink-0 flex-col border-l border-border/80 bg-sidebar">
       <div className="border-b border-border/70 px-4 py-[15px]">
         <h2 className="text-xs font-semibold">文档检查器</h2>
-        <p className="mt-1 text-[10px] text-muted-foreground">
-          元数据与完整性状态
+        <p className="mt-1 text-[11px] text-muted-foreground">
+          签章验签、字体与元数据
         </p>
       </div>
 
@@ -156,11 +419,49 @@ export function DocumentInspector() {
           <div className="mb-3 flex items-center gap-2">
             <BadgeCheck className="size-3.5 text-primary" />
             <h3 className="text-[11px] font-semibold tracking-wide text-muted-foreground uppercase">
-              完整性
+              签章与完整性校验
             </h3>
           </div>
           <VerificationSummary />
         </section>
+
+        {document.fontSubstitutions.length > 0 && (
+          <>
+            <Separator />
+            <section className="p-4">
+              <div className="mb-2 flex items-center gap-2">
+                <Type className="size-3.5 text-amber-600" />
+                <h3 className="text-[11px] font-semibold tracking-wide text-muted-foreground uppercase">
+                  字体替代提示
+                </h3>
+                <Badge variant="warning" className="ml-auto">
+                  {document.fontSubstitutions.length}
+                </Badge>
+              </div>
+              <p className="mb-2 flex items-start gap-1.5 text-[11px] leading-4 text-muted-foreground">
+                <Info className="mt-0.5 size-3 shrink-0" />
+                <span>
+                  以下未内嵌字体在本机未找到精确同名体，已按显式定位坐标使用后备字体渲染：
+                </span>
+              </p>
+              <ul className="space-y-1 text-[11px]">
+                {document.fontSubstitutions.map((sub) => (
+                  <li
+                    key={`${sub.declaredFamily}-${sub.resolvedFamily}`}
+                    className="flex items-center justify-between gap-2 rounded-md bg-muted/50 px-2 py-1"
+                  >
+                    <span className="truncate font-medium">
+                      {sub.declaredFamily}
+                    </span>
+                    <span className="shrink-0 text-muted-foreground">
+                      → {sub.resolvedFamily}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          </>
+        )}
 
         <Separator />
 
@@ -197,6 +498,10 @@ export function DocumentInspector() {
             <Property label="格式" value={`OFD ${document.version ?? ""}`} />
             <Property label="文件大小" value={formatFileSize(document.fileSize)} />
             <Property label="页数" value={`${document.pageCount} 页`} />
+            <Property
+              label="签章/批注"
+              value={`${document.sealCount} 枚印章 · ${document.annotationCount} 处批注`}
+            />
             {page && (
               <Property
                 label="当前页面"
@@ -219,17 +524,38 @@ export function DocumentInspector() {
                 <Badge variant="warning" className="ml-auto">
                   {document.warnings.length}
                 </Badge>
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  onClick={handleCopyWarnings}
+                  aria-label="复制全部解析提示"
+                  title={copiedWarnings ? "已复制" : "复制全部解析提示"}
+                >
+                  <Copy />
+                </Button>
               </div>
               <div className="space-y-2">
-                {document.warnings.slice(0, 5).map((warning) => (
+                {visibleWarnings.map((warning, idx) => (
                   <p
-                    key={warning}
-                    className="rounded-lg bg-amber-50/80 p-2.5 text-[10px] leading-4 text-amber-900"
+                    key={`${idx}-${warning}`}
+                    className="rounded-lg bg-amber-50/80 p-2.5 text-[11px] leading-4 text-amber-900 dark:bg-amber-950/40 dark:text-amber-200"
                   >
                     {warning}
                   </p>
                 ))}
               </div>
+              {document.warnings.length > 5 && (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => setShowAllWarnings((v) => !v)}
+                  className="mt-2 w-full text-xs"
+                >
+                  {showAllWarnings
+                    ? "收起部分提示"
+                    : `展开全部 ${document.warnings.length} 条提示`}
+                </Button>
+              )}
             </section>
           </>
         )}

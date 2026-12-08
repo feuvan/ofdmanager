@@ -1,22 +1,48 @@
-//! Signature verification (GB/T 33190 §18).
+//! Signature verification (GB/T 33190-2016 §18, GB/T 38540-2020, GM/T 0031-2014,
+//! GM/T 0010-2012).
 //!
-//! An OFD signature protects the document by recording, in `SignedInfo`, the
-//! binary digest of every protected file (`References/Reference` →
-//! `FileRef` + `CheckValue`). Tampering with any protected file changes its
-//! digest and breaks the signature. This module re-computes each file's digest
-//! with the declared `CheckMethod` and compares it to `CheckValue`, giving an
-//! **integrity** result.
+//! Performs honest, multi-layer verification without performing any filesystem
+//! or network I/O (keeping `ofd-core` pure and `wasm32`-compatible):
 //!
-//! The cryptographic **authenticity** layer — verifying the `SignedValue`
-//! signature (CMS/SM2 over the signature description, plus certificate
-//! validation) — is a separate, heavier concern and is not performed here.
+//! 1. **Protected file digest integrity** (`SignedInfo/References/Reference`):
+//!    Recomputes every referenced file's digest (`SM3`, `SHA-1`, `SHA-256`, `MD5`)
+//!    against `CheckValue`.
+//! 2. **`Signature.xml` digest binding (`dataHash` / `messageDigest`)**:
+//!    Compares the hash inside `SignedValue.dat` against the actual bytes of
+//!    `Signature.xml`.
+//! 3. **SM2 cryptographic signature authenticity (`sm3WithSM2`)**:
+//!    Verifies the `SES_Signature` (v1/v4) or CMS `SignedData` signature over
+//!    `TBS_Sign` / `signedAttrs` using the embedded X.509 signer certificate's
+//!    SM2 public key (GM/T 0009 default user ID `1234567812345678`), and also
+//!    verifies the inner `SESeal` maker signature when present.
+//! 4. **X.509 certificate metadata & optional CA trust chain**:
+//!    Parses subject, issuer, serial number, validity period, and checks whether
+//!    the signer certificate chains to caller-supplied `trust_anchors`. When no
+//!    trust anchors are supplied, the report honestly distinguishes
+//!    `TrustStatus::UntrustedNoAnchor` from CA-trusted verification.
 
 use base64::Engine;
+use der::{Decode, Encode};
 use digest::Digest;
+use sm2::dsa::{signature::Verifier, Signature as Sm2Signature, VerifyingKey as Sm2VerifyingKey};
+use x509_cert::Certificate;
 
 use crate::container::{Container, ContainerLimits};
 use crate::error::{OfdError, Result};
 use crate::model::{Signature, SignatureType};
+use crate::ses::{
+    decode_cms_signed_data, decode_oid_bytes, decode_ses_signature, decode_sm2_rs_64,
+};
+
+/// Default SM2 distinguishing identifier per GM/T 0009-2012 §10.
+const SM2_DEFAULT_DISTID: &str = "1234567812345678";
+const OID_SM3_WITH_SM2: &str = "1.2.156.10197.1.501";
+const OID_SM2_SIGN: &str = "1.2.156.10197.1.301.1";
+const OID_SM2_CURVE: &str = "1.2.156.10197.1.301";
+const OID_EC_PUBLIC_KEY: &str = "1.2.840.10045.2.1";
+const OID_CN: &str = "2.5.4.3";
+const OID_O: &str = "2.5.4.10";
+const OID_OU: &str = "2.5.4.11";
 
 /// Per-reference digest check outcome.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,15 +71,108 @@ pub struct ReferenceReport {
     pub status: DigestStatus,
 }
 
-/// Integrity result for one signature.
+/// Recognized cryptographic envelope format of `SignedValue.dat`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignatureFormat {
+    /// GB/T 38540-2020 electronic seal signature (v4).
+    SesV4,
+    /// GM/T 0031-2014 electronic seal signature (v1).
+    SesV1,
+    /// GM/T 0010-2012 / RFC 5652 CMS SignedData.
+    CmsSignedData,
+    /// Unrecognized or absent `SignedValue.dat`.
+    Unknown,
+}
+
+/// Outcome of the mathematical cryptographic signature check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CryptoStatus {
+    /// `Signature.xml` binding hash and cryptographic signature both verified.
+    Verified,
+    /// `SignedValue` hash does not match the actual `Signature.xml` bytes.
+    DataHashMismatch,
+    /// Cryptographic signature verification failed against the signer's public key.
+    SignatureInvalid,
+    /// Signature algorithm is not currently supported for local verification.
+    UnsupportedAlgorithm(String),
+    /// `Signature.xml` has no `SignedValue` path or the entry is missing.
+    MissingSignedValue,
+    /// `SignedValue` bytes could not be parsed as SES or CMS.
+    MalformedSignedValue(String),
+}
+
+/// Outcome of X.509 certificate trust-chain assessment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrustStatus {
+    /// Signer certificate was cryptographically verified against a caller-supplied trust anchor.
+    TrustedByAnchor,
+    /// Signer certificate parsed cleanly, but no matching CA trust anchor was supplied.
+    UntrustedNoAnchor,
+    /// Certificate could not be parsed or had invalid structure.
+    CertInvalid(String),
+    /// No signer certificate was present in `SignedValue`.
+    NoCertificate,
+}
+
+/// Parsed human-readable metadata from an X.509 certificate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CertificateInfo {
+    pub subject_cn: Option<String>,
+    pub subject_org: Option<String>,
+    pub subject_ou: Option<String>,
+    pub issuer_cn: Option<String>,
+    pub issuer_org: Option<String>,
+    pub serial_hex: String,
+    pub not_before: String,
+    pub not_after: String,
+    pub public_key_alg: String,
+    pub self_signed: bool,
+}
+
+/// Metadata extracted from an embedded GB/T 38540 / GM/T 0031 `SESeal`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SealMetadata {
+    pub version: Option<i64>,
+    pub vid: Option<String>,
+    pub es_id: Option<String>,
+    pub name: Option<String>,
+    pub seal_type: Option<i64>,
+    pub valid_start: Option<String>,
+    pub valid_end: Option<String>,
+    pub maker_cert: Option<CertificateInfo>,
+}
+
+/// Options controlling [`verify_with_options`].
+#[derive(Debug, Clone, Default)]
+pub struct VerifyOptions {
+    pub limits: ContainerLimits,
+    /// Optional DER-encoded CA root/issuer X.509 certificates trusted by the host.
+    pub trust_anchors: Vec<Vec<u8>>,
+}
+
+/// Full multi-layer verification result for one signature.
 #[derive(Debug, Clone)]
 pub struct SignatureReport {
     pub id: String,
     pub sig_type: SignatureType,
+    pub signature_xml_path: String,
     pub provider: Option<String>,
     pub signature_method: Option<String>,
     pub signature_date_time: Option<String>,
     pub references: Vec<ReferenceReport>,
+    pub format: SignatureFormat,
+    /// Whether `SignedValue`'s `dataHash`/`messageDigest` matched `Signature.xml`.
+    pub data_hash_ok: Option<bool>,
+    /// Mathematical verification status of the document signature.
+    pub crypto_status: CryptoStatus,
+    /// Mathematical verification status of the inner `SESeal` maker signature (if Seal).
+    pub seal_crypto_status: Option<CryptoStatus>,
+    /// Decoded seal metadata (when `SignedValue` is a SES envelope).
+    pub seal_info: Option<SealMetadata>,
+    /// Parsed signer X.509 certificate metadata.
+    pub signer_cert: Option<CertificateInfo>,
+    /// Honest CA trust-chain status.
+    pub trust_status: TrustStatus,
 }
 
 impl SignatureReport {
@@ -61,31 +180,60 @@ impl SignatureReport {
     pub fn integrity_ok(&self) -> bool {
         !self.references.is_empty() && self.references.iter().all(|r| r.status == DigestStatus::Ok)
     }
+
+    /// True when file digests, `Signature.xml` binding, and mathematical
+    /// cryptographic signature verification all succeeded.
+    pub fn crypto_ok(&self) -> bool {
+        self.integrity_ok() && self.crypto_status == CryptoStatus::Verified
+    }
 }
 
-/// Verify the file-digest integrity of each signature against the package bytes.
+/// Verify file-digest integrity and cryptographic authenticity of each signature
+/// against the package bytes using default limits and no trust anchors.
 pub fn verify(ofd_bytes: Vec<u8>, signatures: &[Signature]) -> Result<Vec<SignatureReport>> {
-    verify_with_limits(ofd_bytes, signatures, ContainerLimits::default())
+    verify_with_options(ofd_bytes, signatures, VerifyOptions::default())
 }
 
-/// Verify file digests with caller-selected ZIP/read limits.
-///
-/// The cumulative read budget is shared by every signature in this call. This
-/// prevents a document from multiplying decompression and hashing work by
-/// repeating the same protected files across many signatures.
+/// Verify file digests and cryptographic authenticity with caller-selected ZIP/read limits.
 pub fn verify_with_limits(
     ofd_bytes: Vec<u8>,
     signatures: &[Signature],
     limits: ContainerLimits,
 ) -> Result<Vec<SignatureReport>> {
-    let mut container = Container::open_with_limits(ofd_bytes, limits)?;
+    verify_with_options(
+        ofd_bytes,
+        signatures,
+        VerifyOptions {
+            limits,
+            trust_anchors: Vec::new(),
+        },
+    )
+}
+
+/// Verify signatures with full control over container limits and trusted CA anchors.
+pub fn verify_with_options(
+    ofd_bytes: Vec<u8>,
+    signatures: &[Signature],
+    options: VerifyOptions,
+) -> Result<Vec<SignatureReport>> {
+    let mut container = Container::open_with_limits(ofd_bytes, options.limits)?;
+    let anchors: Vec<Certificate> = options
+        .trust_anchors
+        .iter()
+        .filter_map(|der| Certificate::from_der(der).ok())
+        .collect();
     Ok(signatures
         .iter()
-        .map(|signature| verify_one(&mut container, signature))
+        .map(|signature| verify_one(&mut container, signature, &anchors))
         .collect())
 }
 
-fn verify_one(c: &mut Container, sig: &Signature) -> SignatureReport {
+fn verify_one(
+    c: &mut Container,
+    sig: &Signature,
+    trust_anchors: &[Certificate],
+) -> SignatureReport {
+    // Layer 1: protected file digests (GB/T 33190 §18.2.2).
     let references = sig
         .references
         .iter()
@@ -111,14 +259,369 @@ fn verify_one(c: &mut Container, sig: &Signature) -> SignatureReport {
         })
         .collect();
 
+    // Layers 2–4: Signature.xml hash binding, SM2 math verification, certificate info.
+    let crypto_layer = verify_crypto_layer(c, sig, trust_anchors);
+
     SignatureReport {
         id: sig.id.clone(),
         sig_type: sig.sig_type,
+        signature_xml_path: sig.base_loc.clone(),
         provider: sig.provider.clone(),
         signature_method: sig.signature_method.clone(),
         signature_date_time: sig.signature_date_time.clone(),
         references,
+        format: crypto_layer.format,
+        data_hash_ok: crypto_layer.data_hash_ok,
+        crypto_status: crypto_layer.crypto_status,
+        seal_crypto_status: crypto_layer.seal_crypto_status,
+        seal_info: crypto_layer.seal_info,
+        signer_cert: crypto_layer.signer_cert,
+        trust_status: crypto_layer.trust_status,
     }
+}
+
+struct CryptoLayerOutcome {
+    format: SignatureFormat,
+    data_hash_ok: Option<bool>,
+    crypto_status: CryptoStatus,
+    seal_crypto_status: Option<CryptoStatus>,
+    seal_info: Option<SealMetadata>,
+    signer_cert: Option<CertificateInfo>,
+    trust_status: TrustStatus,
+}
+
+impl CryptoLayerOutcome {
+    fn missing() -> Self {
+        Self {
+            format: SignatureFormat::Unknown,
+            data_hash_ok: None,
+            crypto_status: CryptoStatus::MissingSignedValue,
+            seal_crypto_status: None,
+            seal_info: None,
+            signer_cert: None,
+            trust_status: TrustStatus::NoCertificate,
+        }
+    }
+}
+
+fn verify_crypto_layer(
+    c: &mut Container,
+    sig: &Signature,
+    trust_anchors: &[Certificate],
+) -> CryptoLayerOutcome {
+    let signed_value_path = sig
+        .signed_value_loc
+        .as_deref()
+        .or(sig.signed_value.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let Some(sv_path) = signed_value_path else {
+        return CryptoLayerOutcome::missing();
+    };
+    let Ok(sv_bytes) = read_entry_flexible(c, sv_path) else {
+        return CryptoLayerOutcome::missing();
+    };
+
+    let sig_xml_bytes = if !sig.base_loc.is_empty() {
+        read_entry_flexible(c, &sig.base_loc).ok()
+    } else {
+        None
+    };
+
+    // 1. Try GB/T 38540 v4 / GM/T 0031 v1 SES_Signature.
+    if let Some(ses) = decode_ses_signature(&sv_bytes) {
+        let format = if ses.version == 1 {
+            SignatureFormat::SesV1
+        } else {
+            SignatureFormat::SesV4
+        };
+        let data_hash_ok = sig_xml_bytes.as_deref().map(|xml| {
+            let expected = &ses.data_hash;
+            matches_signature_xml_hash(expected, &ses.sign_alg_oid, xml)
+        });
+
+        let (signer_cert, trust_status, cert_parsed) =
+            parse_and_check_cert(&ses.signer_cert_der, trust_anchors);
+
+        let crypto_status = if data_hash_ok == Some(false) {
+            CryptoStatus::DataHashMismatch
+        } else if let Some(ref cert) = cert_parsed {
+            verify_signature_with_cert(cert, &ses.sign_alg_oid, &ses.tbs_der, &ses.signature)
+        } else {
+            CryptoStatus::MalformedSignedValue("invalid signer X.509 certificate".into())
+        };
+
+        let (seal_info, seal_crypto_status) = match ses.eseal {
+            Some(ref seal) => {
+                let (maker_cert_info, _, maker_cert_parsed) = match seal.maker_cert_der.as_deref() {
+                    Some(der) => parse_and_check_cert(der, trust_anchors),
+                    None => (None, TrustStatus::NoCertificate, None),
+                };
+                let seal_status =
+                    match (
+                        maker_cert_parsed.as_ref(),
+                        seal.maker_sign_alg_oid.as_deref(),
+                        seal.maker_signature.as_deref(),
+                    ) {
+                        (Some(cert), Some(alg), Some(sig_bytes)) => Some(
+                            verify_signature_with_cert(cert, alg, &seal.maker_tbs_der, sig_bytes),
+                        ),
+                        _ => None,
+                    };
+                let meta = SealMetadata {
+                    version: seal.version,
+                    vid: seal.vid.clone(),
+                    es_id: seal.es_id.clone(),
+                    name: seal.name.clone(),
+                    seal_type: seal.seal_type,
+                    valid_start: seal.valid_start.clone(),
+                    valid_end: seal.valid_end.clone(),
+                    maker_cert: maker_cert_info,
+                };
+                (Some(meta), seal_status)
+            }
+            None => (None, None),
+        };
+
+        return CryptoLayerOutcome {
+            format,
+            data_hash_ok,
+            crypto_status,
+            seal_crypto_status,
+            seal_info,
+            signer_cert,
+            trust_status,
+        };
+    }
+
+    // 2. Try GM/T 0010 / RFC 5652 CMS SignedData.
+    if let Some(cms) = decode_cms_signed_data(&sv_bytes) {
+        let data_hash_ok = match (cms.message_digest.as_deref(), sig_xml_bytes.as_deref()) {
+            (Some(md), Some(xml)) => Some(matches_signature_xml_hash(md, &cms.digest_alg_oid, xml)),
+            _ => None,
+        };
+
+        let cert_der = cms.certificates.first().map(Vec::as_slice);
+        let (signer_cert, trust_status, cert_parsed) = match cert_der {
+            Some(der) => parse_and_check_cert(der, trust_anchors),
+            None => (None, TrustStatus::NoCertificate, None),
+        };
+
+        let crypto_status = if data_hash_ok == Some(false) {
+            CryptoStatus::DataHashMismatch
+        } else if let Some(ref cert) = cert_parsed {
+            let message_to_verify: Option<&[u8]> = cms
+                .signed_attrs_set_der
+                .as_deref()
+                .or(cms.encap_content.as_deref())
+                .or(sig_xml_bytes.as_deref());
+            match message_to_verify {
+                Some(msg) => {
+                    // Combine digest + sign OIDs if sign_alg_oid is bare SM2 (`1.2.156.10197.1.301`
+                    // or GM/T 0006 `1.2.156.10197.1.301.1` SM2-1 digital signature).
+                    let effective_alg = if cms.sign_alg_oid == OID_SM2_CURVE
+                        || cms.sign_alg_oid == OID_SM2_SIGN
+                        || cms.sign_alg_oid == OID_EC_PUBLIC_KEY
+                    {
+                        if matches!(resolve_method(&cms.digest_alg_oid), Method::Sm3) {
+                            OID_SM3_WITH_SM2
+                        } else {
+                            &cms.sign_alg_oid
+                        }
+                    } else {
+                        &cms.sign_alg_oid
+                    };
+                    verify_signature_with_cert(cert, effective_alg, msg, &cms.signature)
+                }
+                None => CryptoStatus::MalformedSignedValue(
+                    "no signed message payload available for CMS verification".into(),
+                ),
+            }
+        } else {
+            CryptoStatus::MalformedSignedValue("no valid signer X.509 certificate in CMS".into())
+        };
+
+        return CryptoLayerOutcome {
+            format: SignatureFormat::CmsSignedData,
+            data_hash_ok,
+            crypto_status,
+            seal_crypto_status: None,
+            seal_info: None,
+            signer_cert,
+            trust_status,
+        };
+    }
+
+    CryptoLayerOutcome {
+        format: SignatureFormat::Unknown,
+        data_hash_ok: None,
+        crypto_status: CryptoStatus::MalformedSignedValue(
+            "SignedValue is neither SES (GB/T 38540 / GM/T 0031) nor CMS SignedData".into(),
+        ),
+        seal_crypto_status: None,
+        seal_info: None,
+        signer_cert: None,
+        trust_status: TrustStatus::NoCertificate,
+    }
+}
+
+fn read_entry_flexible(c: &mut Container, path: &str) -> Result<Vec<u8>> {
+    c.read_normalized(path)
+}
+
+fn matches_signature_xml_hash(expected: &[u8], alg_oid: &str, xml_bytes: &[u8]) -> bool {
+    let actual = if alg_oid == OID_SM3_WITH_SM2 || matches!(resolve_method(alg_oid), Method::Sm3) {
+        sm3::Sm3::digest(xml_bytes).to_vec()
+    } else if let Some(d) = digest(alg_oid, xml_bytes) {
+        d
+    } else {
+        // Default to SM3 if 32 bytes (most Chinese OFD seals), else try SHA-256.
+        let sm3_hash = sm3::Sm3::digest(xml_bytes).to_vec();
+        if expected == sm3_hash.as_slice() {
+            return true;
+        }
+        sha2::Sha256::digest(xml_bytes).to_vec()
+    };
+    expected == actual.as_slice()
+}
+
+fn verify_signature_with_cert(
+    cert: &Certificate,
+    alg_oid: &str,
+    message: &[u8],
+    sig_bytes: &[u8],
+) -> CryptoStatus {
+    if alg_oid == OID_SM3_WITH_SM2 || alg_oid.eq_ignore_ascii_case("SM2") {
+        let spki = &cert.tbs_certificate.subject_public_key_info;
+        let pub_bytes = spki.subject_public_key.raw_bytes();
+        let Ok(vk) = Sm2VerifyingKey::from_sec1_bytes(SM2_DEFAULT_DISTID, pub_bytes) else {
+            return CryptoStatus::MalformedSignedValue(
+                "signer certificate does not contain a valid SM2 public key".into(),
+            );
+        };
+        let Some(rs64) = decode_sm2_rs_64(sig_bytes) else {
+            return CryptoStatus::MalformedSignedValue("invalid SM2 signature encoding".into());
+        };
+        let Ok(sig) = Sm2Signature::from_slice(&rs64) else {
+            return CryptoStatus::SignatureInvalid;
+        };
+        if vk.verify(message, &sig).is_ok() {
+            CryptoStatus::Verified
+        } else {
+            CryptoStatus::SignatureInvalid
+        }
+    } else {
+        CryptoStatus::UnsupportedAlgorithm(alg_oid.to_string())
+    }
+}
+
+fn parse_and_check_cert(
+    der: &[u8],
+    trust_anchors: &[Certificate],
+) -> (Option<CertificateInfo>, TrustStatus, Option<Certificate>) {
+    let cert = match Certificate::from_der(der) {
+        Ok(c) => c,
+        Err(e) => {
+            return (
+                None,
+                TrustStatus::CertInvalid(format!("X.509 decode failed: {e}")),
+                None,
+            )
+        }
+    };
+
+    let subject_cn = find_rdn_attr(&cert.tbs_certificate.subject, OID_CN);
+    let subject_org = find_rdn_attr(&cert.tbs_certificate.subject, OID_O);
+    let subject_ou = find_rdn_attr(&cert.tbs_certificate.subject, OID_OU);
+    let issuer_cn = find_rdn_attr(&cert.tbs_certificate.issuer, OID_CN);
+    let issuer_org = find_rdn_attr(&cert.tbs_certificate.issuer, OID_O);
+    let serial_hex = cert
+        .tbs_certificate
+        .serial_number
+        .as_bytes()
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect::<Vec<_>>()
+        .join(":");
+    let not_before = cert.tbs_certificate.validity.not_before.to_string();
+    let not_after = cert.tbs_certificate.validity.not_after.to_string();
+    let spki = &cert.tbs_certificate.subject_public_key_info;
+    let pk_oid = spki.algorithm.oid.to_string();
+    let public_key_alg = if pk_oid == OID_EC_PUBLIC_KEY {
+        // Check curve parameter OID for SM2 (1.2.156.10197.1.301).
+        let is_sm2 = spki
+            .algorithm
+            .parameters
+            .as_ref()
+            .and_then(|p| p.to_der().ok())
+            .and_then(|b| (b.len() >= 2 && b[0] == 0x06).then(|| decode_oid_bytes(&b[2..])))
+            .flatten()
+            .as_deref()
+            == Some(OID_SM2_CURVE);
+        if is_sm2 {
+            "SM2 (sm2p256v1)".to_string()
+        } else {
+            "EC".to_string()
+        }
+    } else if pk_oid == "1.2.840.113549.1.1.1" {
+        "RSA".to_string()
+    } else {
+        pk_oid
+    };
+    let self_signed = cert.tbs_certificate.subject == cert.tbs_certificate.issuer;
+
+    let info = CertificateInfo {
+        subject_cn,
+        subject_org,
+        subject_ou,
+        issuer_cn,
+        issuer_org,
+        serial_hex,
+        not_before,
+        not_after,
+        public_key_alg,
+        self_signed,
+    };
+
+    // Check against caller-supplied trust anchors (pure Rust, no OS I/O).
+    let trusted = trust_anchors.iter().any(|anchor| {
+        if anchor == &cert {
+            return true;
+        }
+        if anchor.tbs_certificate.subject != cert.tbs_certificate.issuer {
+            return false;
+        }
+        let Ok(tbs_der) = cert.tbs_certificate.to_der() else {
+            return false;
+        };
+        let sig_oid = cert.signature_algorithm.oid.to_string();
+        let sig_bytes = cert.signature.raw_bytes();
+        verify_signature_with_cert(anchor, &sig_oid, &tbs_der, sig_bytes) == CryptoStatus::Verified
+    });
+
+    let trust_status = if trusted {
+        TrustStatus::TrustedByAnchor
+    } else {
+        TrustStatus::UntrustedNoAnchor
+    };
+
+    (Some(info), trust_status, Some(cert))
+}
+
+fn find_rdn_attr(name: &x509_cert::name::Name, target_oid: &str) -> Option<String> {
+    for rdn in &name.0 {
+        for atv in rdn.0.iter() {
+            if atv.oid.to_string() == target_oid {
+                if let Ok(s) = std::str::from_utf8(atv.value.value()) {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        return Some(trimmed.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 /// XML Schema `base64Binary` permits the four XML formatting whitespace
@@ -190,7 +693,6 @@ mod tests {
 
     #[test]
     fn sm3_known_vector() {
-        // SM3("abc") per GB/T 32905.
         let d = digest("SM3", b"abc").unwrap();
         assert_eq!(
             hex(&d),
@@ -200,8 +702,6 @@ mod tests {
 
     #[test]
     fn sha1_known_vector() {
-        // SHA-1("abc") from FIPS PUB 180-1; SHA1 is the second digest method
-        // explicitly enumerated by GB/T 33190 Signature.xsd.
         let digest = digest("SHA1", b"abc").unwrap();
         assert_eq!(hex(&digest), "a9993e364706816aba3e25717850c26c9cd0d89d");
         assert_eq!(method_name("1.3.14.3.2.26"), "SHA-1");
@@ -233,15 +733,12 @@ mod tests {
         let signature = Signature {
             id: "sig".into(),
             sig_type: SignatureType::Sign,
-            provider: None,
-            signature_method: None,
-            signature_date_time: None,
             references: vec![crate::model::SignReference {
                 file_ref: "/protected".into(),
                 check_method: "MD5".into(),
                 check_value: String::new(),
             }],
-            signed_value: None,
+            ..Default::default()
         };
 
         let reports = verify_with_limits(bytes, &[signature.clone(), signature], limits).unwrap();
@@ -266,15 +763,12 @@ mod tests {
         let signature = Signature {
             id: "sig".into(),
             sig_type: SignatureType::Sign,
-            provider: None,
-            signature_method: None,
-            signature_date_time: None,
             references: vec![crate::model::SignReference {
                 file_ref: "/protected".into(),
                 check_method: "MD5".into(),
                 check_value: String::new(),
             }],
-            signed_value: None,
+            ..Default::default()
         };
         let reports = verify(bytes, &[signature]).unwrap();
         assert_eq!(reports[0].references[0].status, DigestStatus::ReadError);
@@ -288,15 +782,12 @@ mod tests {
         let signature = Signature {
             id: "sig".into(),
             sig_type: SignatureType::Sign,
-            provider: None,
-            signature_method: None,
-            signature_date_time: None,
             references: vec![crate::model::SignReference {
                 file_ref: "/protected".into(),
                 check_method: "MD5".into(),
                 check_value: format!("  {}\n\t{}\r ", &encoded[..8], &encoded[8..]),
             }],
-            signed_value: None,
+            ..Default::default()
         };
 
         let reports = verify(bytes, &[signature]).unwrap();
@@ -312,15 +803,12 @@ mod tests {
             let signature = Signature {
                 id: "sig".into(),
                 sig_type: SignatureType::Sign,
-                provider: None,
-                signature_method: None,
-                signature_date_time: None,
                 references: vec![crate::model::SignReference {
                     file_ref: file_ref.into(),
                     check_method: "MD5".into(),
                     check_value: check_value.clone(),
                 }],
-                signed_value: None,
+                ..Default::default()
             };
             verify(bytes.clone(), &[signature]).unwrap()[0].references[0].status
         };

@@ -35,21 +35,60 @@ fn fixtures_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures")
 }
 
-/// Deterministic fallback fonts, if fetched (`scripts/fetch-fonts.sh`). Matching
-/// the reference renderer's fonts keeps the golden comparison meaningful.
+/// Deterministic SIL OFL 1.1 fallback fonts, if fetched (`scripts/fetch-fonts.sh`).
 fn fallback_fonts() -> Vec<Arc<Vec<u8>>> {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/fonts");
-    [
+    ofd_core::fonts::BUNDLED_OFL_FONTS
+        .iter()
+        .filter_map(|n| std::fs::read(dir.join(n)).ok())
+        .map(Arc::new)
+        .collect()
+}
+
+#[test]
+fn bundled_font_config_contains_no_proprietary_microsoft_fonts() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let forbidden = [
         "simsun.ttf",
         "simhei.ttf",
         "simkai.ttf",
-        "SIMFANG.TTF",
+        "simfang.ttf",
         "xbst.ttf",
-    ]
-    .iter()
-    .filter_map(|n| std::fs::read(dir.join(n)).ok())
-    .map(Arc::new)
-    .collect()
+    ];
+
+    let fetch_script =
+        std::fs::read_to_string(root.join("scripts/fetch-fonts.sh")).expect("read fetch-fonts.sh");
+    // Only check download lines (not cleanup `rm -f` lines).
+    for line in fetch_script.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("rm ") || trimmed.starts_with('#') {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        for name in forbidden {
+            assert!(
+                !lower.contains(name),
+                "scripts/fetch-fonts.sh must not fetch proprietary font {name}: {trimmed}"
+            );
+        }
+    }
+
+    let fonts_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/fonts");
+    if fonts_dir.exists() {
+        for entry in std::fs::read_dir(&fonts_dir).expect("read assets/fonts") {
+            let name = entry
+                .expect("font entry")
+                .file_name()
+                .to_string_lossy()
+                .to_ascii_lowercase();
+            for bad in forbidden {
+                assert_ne!(
+                    name, bad,
+                    "assets/fonts must not contain proprietary font {bad}"
+                );
+            }
+        }
+    }
 }
 
 fn non_white_pixels(rgba: &[u8]) -> usize {

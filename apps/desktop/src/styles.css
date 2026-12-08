@@ -147,3 +147,16 @@ button {
 .loading-bar {
   animation: loading-slide 1.15s ease-in-out infinite;
 }
+
+@media (prefers-reduced-motion: reduce) {
+  .loading-bar {
+    animation: none;
+    width: 100%;
+    opacity: 0.45;
+  }
+}
+
+.ofd-text-layer span::selection {
+  background: rgba(59, 130, 246, 0.28);
+  color: transparent;
+}

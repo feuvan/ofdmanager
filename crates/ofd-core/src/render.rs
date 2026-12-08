@@ -7,7 +7,7 @@
 //! before the page transform is applied.
 
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Cursor;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -175,11 +175,30 @@ pub fn render_page_with(
 /// not own the document bytes/model; callers keep the parsed [`Document`] alive.
 pub struct RenderSession<'a> {
     doc: &'a Document,
+    state: SessionState,
+}
+
+/// Owned, `'static` long-lived renderer backed by an `Arc<Document>`.
+///
+/// Ideal for desktop/mobile/server hosts that keep a document open across page
+/// turns and zoom changes without self-referential lifetimes.
+pub struct DocumentRenderer {
+    doc: Arc<Document>,
+    state: SessionState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DecodedCacheEntry {
+    Image(u64),
+    Seal(SealCacheKey),
+}
+
+struct SessionState {
     fonts: FontResolver,
     draw_params: HashMap<u64, DrawParam>,
-    images: HashMap<u64, &'a MultiMedia>,
-    composites: HashMap<u64, &'a CompositeGraphicUnit>,
-    color_spaces: HashMap<u64, &'a ColorSpace>,
+    images: HashMap<u64, usize>,
+    composites: HashMap<u64, usize>,
+    color_spaces: HashMap<u64, usize>,
     icc_transforms: HashMap<u64, Arc<moxcms::Transform8BitExecutor>>,
     default_color_space: Option<u64>,
     fallback_fonts: Vec<Arc<Vec<u8>>>,
@@ -187,8 +206,9 @@ pub struct RenderSession<'a> {
     stem_darkening: f32,
     strict: bool,
     limits: RenderLimits,
-    decoded_images: HashMap<u64, Option<Arc<image::RgbaImage>>>,
-    decoded_seals: HashMap<SealCacheKey, Arc<Pixmap>>,
+    decoded_images: HashMap<u64, (Option<Arc<image::RgbaImage>>, u64)>,
+    decoded_seals: HashMap<SealCacheKey, (Arc<Pixmap>, u64)>,
+    decoded_lru: VecDeque<DecodedCacheEntry>,
     /// Shared byte accounting for decoded image and seal caches.
     decoded_image_bytes: u64,
 }
@@ -292,9 +312,8 @@ impl RenderBudget {
     }
 }
 
-impl<'a> RenderSession<'a> {
-    /// Build a reusable render session for a parsed document.
-    pub fn new(doc: &'a Document, opts: RenderOptions) -> Self {
+impl SessionState {
+    fn new(doc: &Document, opts: RenderOptions) -> Self {
         let mut draw_params = HashMap::new();
         for draw_param in &doc.resources.draw_params {
             draw_params
@@ -302,26 +321,25 @@ impl<'a> RenderSession<'a> {
                 .or_insert_with(|| draw_param.clone());
         }
         let mut images = HashMap::new();
-        for image in &doc.resources.images {
-            images.entry(image.id).or_insert(image);
+        for (idx, image) in doc.resources.images.iter().enumerate() {
+            images.entry(image.id).or_insert(idx);
         }
         let mut composites = HashMap::new();
-        for composite in &doc.resources.composite_graphic_units {
-            composites.entry(composite.id).or_insert(composite);
+        for (idx, composite) in doc.resources.composite_graphic_units.iter().enumerate() {
+            composites.entry(composite.id).or_insert(idx);
         }
         let mut color_spaces = HashMap::new();
-        for color_space in &doc.resources.color_spaces {
-            color_spaces.entry(color_space.id).or_insert(color_space);
+        for (idx, color_space) in doc.resources.color_spaces.iter().enumerate() {
+            color_spaces.entry(color_space.id).or_insert(idx);
         }
         let mut icc_transforms = HashMap::new();
-        for (&id, color_space) in &color_spaces {
-            if let Some(transform) = create_icc_transform(color_space) {
+        for (&id, &idx) in &color_spaces {
+            if let Some(transform) = create_icc_transform(&doc.resources.color_spaces[idx]) {
                 icc_transforms.insert(id, transform);
             }
         }
 
         Self {
-            doc,
             fonts: FontResolver::with_bundled(&doc.resources.fonts, &opts.fallback_fonts),
             draw_params,
             images,
@@ -336,23 +354,95 @@ impl<'a> RenderSession<'a> {
             limits: opts.limits,
             decoded_images: HashMap::new(),
             decoded_seals: HashMap::new(),
+            decoded_lru: VecDeque::new(),
             decoded_image_bytes: 0,
         }
     }
 
-    /// Render a page with this session, reusing cached document resources.
-    pub fn render_page(&mut self, page_index: usize, dpi: f32) -> Result<Bitmap> {
-        self.render_page_with_budget(page_index, dpi, Rc::new(RenderBudget::default()), false)
+    fn touch_lru(&mut self, entry: DecodedCacheEntry) {
+        if let Some(pos) = self.decoded_lru.iter().position(|e| *e == entry) {
+            self.decoded_lru.remove(pos);
+        }
+        self.decoded_lru.push_back(entry);
+    }
+
+    fn reserve_decoded_cache(&mut self, bytes: u64) -> bool {
+        if bytes > self.limits.max_decoded_image_cache_bytes {
+            return false;
+        }
+        while self
+            .decoded_image_bytes
+            .checked_add(bytes)
+            .is_none_or(|total| total > self.limits.max_decoded_image_cache_bytes)
+        {
+            let Some(oldest) = self.decoded_lru.pop_front() else {
+                self.decoded_images.clear();
+                self.decoded_seals.clear();
+                self.decoded_image_bytes = 0;
+                break;
+            };
+            match oldest {
+                DecodedCacheEntry::Image(id) => {
+                    if let Some((_, freed)) = self.decoded_images.remove(&id) {
+                        self.decoded_image_bytes = self.decoded_image_bytes.saturating_sub(freed);
+                    }
+                }
+                DecodedCacheEntry::Seal(key) => {
+                    if let Some((_, freed)) = self.decoded_seals.remove(&key) {
+                        self.decoded_image_bytes = self.decoded_image_bytes.saturating_sub(freed);
+                    }
+                }
+            }
+        }
+        self.decoded_image_bytes = self.decoded_image_bytes.saturating_add(bytes);
+        true
+    }
+
+    fn decoded_image_rgba(
+        &mut self,
+        doc: &Document,
+        resource_id: u64,
+        budget: &RenderBudget,
+    ) -> Result<Option<Arc<image::RgbaImage>>> {
+        if let Some((cached, _)) = self.decoded_images.get(&resource_id).cloned() {
+            self.touch_lru(DecodedCacheEntry::Image(resource_id));
+            return Ok(cached);
+        }
+        let decoded = match self
+            .images
+            .get(&resource_id)
+            .and_then(|&idx| doc.resources.images.get(idx))
+        {
+            Some(media) => match decode_image_rgba(media, &self.limits, budget) {
+                Ok(image) => Some(Arc::new(image)),
+                Err(error @ OfdError::ResourceLimit(_)) => return Err(error),
+                Err(_) => None,
+            },
+            None => None,
+        };
+        if let Some(image) = decoded.as_ref() {
+            let bytes = u64::from(image.width())
+                .saturating_mul(u64::from(image.height()))
+                .saturating_mul(4);
+            if self.reserve_decoded_cache(bytes) {
+                self.decoded_images
+                    .insert(resource_id, (decoded.clone(), bytes));
+                self.touch_lru(DecodedCacheEntry::Image(resource_id));
+            }
+        } else {
+            self.decoded_images.insert(resource_id, (None, 0));
+        }
+        Ok(decoded)
     }
 
     fn render_page_with_budget(
         &mut self,
+        doc: &Document,
         page_index: usize,
         dpi: f32,
         budget: Rc<RenderBudget>,
         embedded: bool,
     ) -> Result<Bitmap> {
-        let doc = self.doc;
         let page = doc
             .pages
             .get(page_index)
@@ -404,6 +494,7 @@ impl<'a> RenderSession<'a> {
             dpi,
         };
         let mut ctx = RenderCtx {
+            doc,
             session: self,
             frame,
             composite_stack: Vec::new(),
@@ -450,55 +541,80 @@ impl<'a> RenderSession<'a> {
             rgba: pixmap_into_straight_rgba(pixmap),
         })
     }
+}
 
+impl<'a> RenderSession<'a> {
+    /// Build a reusable render session for a parsed document.
+    pub fn new(doc: &'a Document, opts: RenderOptions) -> Self {
+        Self {
+            doc,
+            state: SessionState::new(doc, opts),
+        }
+    }
+
+    /// Render a page with this session, reusing cached document resources.
+    pub fn render_page(&mut self, page_index: usize, dpi: f32) -> Result<Bitmap> {
+        self.state.render_page_with_budget(
+            self.doc,
+            page_index,
+            dpi,
+            Rc::new(RenderBudget::default()),
+            false,
+        )
+    }
+
+    /// Inspect how each declared font in this document resolves.
+    pub fn inspect_fonts(&mut self) -> Vec<crate::fonts::FontResolutionInfo> {
+        self.state.fonts.inspect_fonts(&self.doc.resources.fonts)
+    }
+
+    fn render_page_with_budget(
+        &mut self,
+        page_index: usize,
+        dpi: f32,
+        budget: Rc<RenderBudget>,
+        embedded: bool,
+    ) -> Result<Bitmap> {
+        self.state
+            .render_page_with_budget(self.doc, page_index, dpi, budget, embedded)
+    }
+
+    #[cfg(test)]
     fn decoded_image_rgba(
         &mut self,
         resource_id: u64,
         budget: &RenderBudget,
     ) -> Result<Option<Arc<image::RgbaImage>>> {
-        if !self.decoded_images.contains_key(&resource_id) {
-            let decoded = match self.images.get(&resource_id) {
-                Some(media) => match decode_image_rgba(media, &self.limits, budget) {
-                    Ok(image) => Some(Arc::new(image)),
-                    Err(error @ OfdError::ResourceLimit(_)) => return Err(error),
-                    Err(_) => None,
-                },
-                None => None,
-            };
-            if let Some(image) = decoded.as_ref() {
-                let bytes = u64::from(image.width())
-                    .saturating_mul(u64::from(image.height()))
-                    .saturating_mul(4);
-                if self.reserve_decoded_cache(bytes) {
-                    self.decoded_images.insert(resource_id, decoded.clone());
-                }
-            } else {
-                self.decoded_images.insert(resource_id, None);
-            }
-            // An image larger than the cache budget is still returned for this
-            // draw, but it is not retained after the caller drops the Arc.
-            if !self.decoded_images.contains_key(&resource_id) {
-                return Ok(decoded);
-            }
-        }
-        Ok(self.decoded_images.get(&resource_id).and_then(Clone::clone))
+        self.state.decoded_image_rgba(self.doc, resource_id, budget)
+    }
+}
+
+impl DocumentRenderer {
+    /// Build a `'static` reusable renderer owning an `Arc<Document>`.
+    pub fn new(doc: Arc<Document>, opts: RenderOptions) -> Self {
+        let state = SessionState::new(&doc, opts);
+        Self { doc, state }
     }
 
-    fn reserve_decoded_cache(&mut self, bytes: u64) -> bool {
-        if bytes > self.limits.max_decoded_image_cache_bytes {
-            return false;
-        }
-        match self.decoded_image_bytes.checked_add(bytes) {
-            Some(total) if total <= self.limits.max_decoded_image_cache_bytes => {
-                self.decoded_image_bytes = total;
-            }
-            _ => {
-                self.decoded_images.clear();
-                self.decoded_seals.clear();
-                self.decoded_image_bytes = bytes;
-            }
-        }
-        true
+    /// Render a page reusing cached fonts, decoded images, and seals.
+    pub fn render_page(&mut self, page_index: usize, dpi: f32) -> Result<Bitmap> {
+        self.state.render_page_with_budget(
+            &self.doc,
+            page_index,
+            dpi,
+            Rc::new(RenderBudget::default()),
+            false,
+        )
+    }
+
+    /// Inspect how each declared font in this document resolves.
+    pub fn inspect_fonts(&mut self) -> Vec<crate::fonts::FontResolutionInfo> {
+        self.state.fonts.inspect_fonts(&self.doc.resources.fonts)
+    }
+
+    /// Access the underlying document model.
+    pub fn document(&self) -> &Document {
+        &self.doc
     }
 }
 
@@ -512,7 +628,8 @@ struct RenderFrame {
 }
 
 struct RenderCtx<'s, 'a> {
-    session: &'s mut RenderSession<'a>,
+    doc: &'a Document,
+    session: &'s mut SessionState,
     frame: RenderFrame,
     composite_stack: Vec<u64>,
     composite_surface_pixels: u64,
@@ -794,7 +911,12 @@ impl<'s, 'a> RenderCtx<'s, 'a> {
                 co.resource_id
             ));
         }
-        let Some(unit) = self.session.composites.get(&co.resource_id).copied() else {
+        let Some(unit) = self
+            .session
+            .composites
+            .get(&co.resource_id)
+            .and_then(|&idx| self.doc.resources.composite_graphic_units.get(idx))
+        else {
             return self.skip_or_error(format!(
                 "unresolved CompositeGraphicUnit id {}",
                 co.resource_id
@@ -1223,11 +1345,13 @@ impl<'s, 'a> RenderCtx<'s, 'a> {
         let object_mask = self.object_mask(&im.common, inherited_dps)?;
         let rgba = match self
             .session
-            .decoded_image_rgba(im.resource_id, &self.budget)?
+            .decoded_image_rgba(self.doc, im.resource_id, &self.budget)?
         {
             Some(image) => Some(image),
             None => match im.substitution {
-                Some(id) => self.session.decoded_image_rgba(id, &self.budget)?,
+                Some(id) => self
+                    .session
+                    .decoded_image_rgba(self.doc, id, &self.budget)?,
                 None => None,
             },
         };
@@ -1248,7 +1372,10 @@ impl<'s, 'a> RenderCtx<'s, 'a> {
             ));
         }
         let image_mask = if let Some(mask_id) = im.image_mask {
-            let Some(mask) = self.session.decoded_image_rgba(mask_id, &self.budget)? else {
+            let Some(mask) = self
+                .session
+                .decoded_image_rgba(self.doc, mask_id, &self.budget)?
+            else {
                 return self.skip_or_error(format!(
                     "image object {} mask resource {mask_id} is missing, unsupported, or failed to decode",
                     im.common.id
@@ -1503,8 +1630,9 @@ impl<'s, 'a> RenderCtx<'s, 'a> {
             appearance: Arc::as_ptr(&seal.appearance) as usize,
             dpi_bits,
         };
-        if let Some(cached) = self.session.decoded_seals.get(&key) {
-            return Ok(cached.clone());
+        if let Some((cached, _)) = self.session.decoded_seals.get(&key).cloned() {
+            self.session.touch_lru(DecodedCacheEntry::Seal(key));
+            return Ok(cached);
         }
 
         let pixmap = match seal.appearance.as_ref() {
@@ -1518,7 +1646,10 @@ impl<'s, 'a> RenderCtx<'s, 'a> {
             .saturating_mul(4);
         let pixmap = Arc::new(pixmap);
         if self.session.reserve_decoded_cache(bytes) {
-            self.session.decoded_seals.insert(key, pixmap.clone());
+            self.session
+                .decoded_seals
+                .insert(key, (pixmap.clone(), bytes));
+            self.session.touch_lru(DecodedCacheEntry::Seal(key));
         }
         Ok(pixmap)
     }
@@ -1687,7 +1818,12 @@ impl<'s, 'a> RenderCtx<'s, 'a> {
 
     fn resolve_basic(&self, c: &BasicColor) -> Color {
         let cs_id = c.color_space.or(self.session.default_color_space);
-        let color_space = cs_id.and_then(|id| self.session.color_spaces.get(&id).copied());
+        let color_space = cs_id.and_then(|id| {
+            self.session
+                .color_spaces
+                .get(&id)
+                .and_then(|&idx| self.doc.resources.color_spaces.get(idx))
+        });
         let components = c.components.as_deref().or_else(|| {
             c.index
                 .and_then(|index| color_space.and_then(|space| space.palette.get(index)))
@@ -1930,6 +2066,7 @@ impl<'s, 'a> RenderCtx<'s, 'a> {
         {
             let composite_stack = self.composite_stack.clone();
             let mut cell = RenderCtx {
+                doc: self.doc,
                 session: &mut *self.session,
                 frame: RenderFrame {
                     base: Transform::from_scale(scale, scale),
@@ -2512,16 +2649,16 @@ fn push_cmd(b: &mut PathBuilder, cmd: &PathCommand) {
 /// ids are CIDs and are mapped to GIDs via `cid_to_gid`.
 /// One positioned glyph in a text run: the glyph to outline and whether it should
 /// be drawn (a `.notdef`/whitespace slot still consumes a `DeltaX` advance).
-struct GlyphSlot {
-    gid: ttf_parser::GlyphId,
-    draw: bool,
+pub(crate) struct GlyphSlot {
+    pub(crate) gid: ttf_parser::GlyphId,
+    pub(crate) draw: bool,
     /// Index into the text object's resolved face list. Explicit producer glyph
     /// ids always use face 0; cmap-mapped substitute glyphs may select another
     /// injected face for per-character coverage.
-    face_index: usize,
+    pub(crate) face_index: usize,
 }
 
-fn cmap_slot(gid: Option<ttf_parser::GlyphId>, ch: char) -> GlyphSlot {
+pub(crate) fn cmap_slot(gid: Option<ttf_parser::GlyphId>, ch: char) -> GlyphSlot {
     let gid = gid
         .filter(|glyph| glyph.0 != 0)
         .unwrap_or(ttf_parser::GlyphId(0));
@@ -2532,7 +2669,7 @@ fn cmap_slot(gid: Option<ttf_parser::GlyphId>, ch: char) -> GlyphSlot {
     }
 }
 
-fn font_face_key(font: &ResolvedFont) -> (usize, u32) {
+pub(crate) fn font_face_key(font: &ResolvedFont) -> (usize, u32) {
     (Arc::as_ptr(&font.data) as usize, font.index)
 }
 
@@ -2546,7 +2683,7 @@ fn cg_span_at(transforms: &[CgTransform], idx: usize) -> Option<&CgTransform> {
 
 /// Index transform starts once per text object. A linear scan for every source
 /// code makes a large but otherwise valid text object quadratic to render.
-fn cg_transform_index(transforms: &[CgTransform]) -> HashMap<usize, &CgTransform> {
+pub(crate) fn cg_transform_index(transforms: &[CgTransform]) -> HashMap<usize, &CgTransform> {
     let mut index = HashMap::with_capacity(transforms.len());
     for transform in transforms {
         index.entry(transform.code_position).or_insert(transform);
@@ -2558,7 +2695,7 @@ fn cg_transform_index(transforms: &[CgTransform]) -> HashMap<usize, &CgTransform
 /// `CGTransform` that started in an earlier run. `CodePosition`/`CodeCount`
 /// address the concatenated source codes of the whole `TextObject`, so a span
 /// may legally cross a `TextCode` boundary.
-fn glyph_slots_for_run(
+pub(crate) fn glyph_slots_for_run(
     chars: &[char],
     run_start: usize,
     covered_until: &mut usize,
@@ -2621,7 +2758,7 @@ fn cg_span_slots(
 ///
 /// Priority: explicit delta at `i` -> repeat the last delta (short list) ->
 /// caller-provided fallback.
-fn advance(deltas: &[f32], i: usize, fallback: f32) -> f32 {
+pub(crate) fn advance(deltas: &[f32], i: usize, fallback: f32) -> f32 {
     if let Some(d) = deltas.get(i) {
         *d
     } else if let Some(last) = deltas.last() {
@@ -2631,13 +2768,18 @@ fn advance(deltas: &[f32], i: usize, fallback: f32) -> f32 {
     }
 }
 
-fn glyph_advance(gid: ttf_parser::GlyphId, face: &Face, gscale: f32, font_size: f32) -> f32 {
+pub(crate) fn glyph_advance(
+    gid: ttf_parser::GlyphId,
+    face: &Face,
+    gscale: f32,
+    font_size: f32,
+) -> f32 {
     face.glyph_hor_advance(gid)
         .map(|adv| adv as f32 * gscale)
         .unwrap_or(font_size * 0.5)
 }
 
-fn normalize_direction(d: Direction) -> u16 {
+pub(crate) fn normalize_direction(d: Direction) -> u16 {
     match d.0.rem_euclid(360) {
         45..=134 => 90,
         135..=224 => 180,
@@ -2646,7 +2788,7 @@ fn normalize_direction(d: Direction) -> u16 {
     }
 }
 
-fn read_advance_vector(advance: f32, direction: u16) -> (f32, f32) {
+pub(crate) fn read_advance_vector(advance: f32, direction: u16) -> (f32, f32) {
     match direction {
         90 => (0.0, advance),
         180 => (-advance, 0.0),
@@ -4031,10 +4173,16 @@ mod tests {
         let doc = doc_with_objects(Vec::new(), resources);
         let session = RenderSession::new(&doc, RenderOptions::default());
 
-        assert_eq!(session.draw_params[&1].line_width, Some(1.0));
-        assert_eq!(session.images[&2].data, [1]);
-        assert_eq!(session.composites[&3].width, 1.0);
-        assert_eq!(session.color_spaces[&4].kind, ColorSpaceKind::Gray);
+        assert_eq!(session.state.draw_params[&1].line_width, Some(1.0));
+        assert_eq!(doc.resources.images[session.state.images[&2]].data, [1]);
+        assert_eq!(
+            doc.resources.composite_graphic_units[session.state.composites[&3]].width,
+            1.0
+        );
+        assert_eq!(
+            doc.resources.color_spaces[session.state.color_spaces[&4]].kind,
+            ColorSpaceKind::Gray
+        );
     }
 
     fn pixel(b: &Bitmap, x: u32, y: u32) -> [u8; 4] {
@@ -4230,7 +4378,8 @@ mod tests {
         let doc = doc_with_objects(Vec::new(), resources);
         let mut session = RenderSession::new(&doc, RenderOptions::default());
         let ctx = RenderCtx {
-            session: &mut session,
+            doc: &doc,
+            session: &mut session.state,
             frame: RenderFrame {
                 base: Transform::identity(),
                 origin: (0.0, 0.0),
@@ -4576,11 +4725,11 @@ mod tests {
         let budget = RenderBudget::default();
 
         assert!(session.decoded_image_rgba(1, &budget).unwrap().is_some());
-        assert!(session.decoded_images.contains_key(&1));
+        assert!(session.state.decoded_images.contains_key(&1));
         assert!(session.decoded_image_rgba(2, &budget).unwrap().is_some());
-        assert!(!session.decoded_images.contains_key(&1));
-        assert!(session.decoded_images.contains_key(&2));
-        assert_eq!(session.decoded_image_bytes, 4);
+        assert!(!session.state.decoded_images.contains_key(&1));
+        assert!(session.state.decoded_images.contains_key(&2));
+        assert_eq!(session.state.decoded_image_bytes, 4);
     }
 
     #[test]
@@ -4659,8 +4808,8 @@ mod tests {
         ];
         let mut session = RenderSession::new(&doc, RenderOptions::default());
         session.render_page(0, 96.0).unwrap();
-        assert_eq!(session.decoded_seals.len(), 1);
-        assert_eq!(session.decoded_image_bytes, 4);
+        assert_eq!(session.state.decoded_seals.len(), 1);
+        assert_eq!(session.state.decoded_image_bytes, 4);
     }
 
     #[test]
@@ -5752,7 +5901,8 @@ mod tests {
         let mut session = RenderSession::new(&doc, RenderOptions::default());
         let scale = 96.0 / crate::geom::MM_PER_INCH;
         let mut ctx = RenderCtx {
-            session: &mut session,
+            doc: &doc,
+            session: &mut session.state,
             frame: RenderFrame {
                 base: Transform::from_scale(scale, scale),
                 origin: (0.0, 0.0),
@@ -5799,7 +5949,8 @@ mod tests {
             },
         );
         let mut ctx = RenderCtx {
-            session: &mut session,
+            doc: &doc,
+            session: &mut session.state,
             frame: RenderFrame {
                 base: Transform::identity(),
                 origin: (0.0, 0.0),
@@ -5848,7 +5999,8 @@ mod tests {
             },
         );
         let mut ctx = RenderCtx {
-            session: &mut session,
+            doc: &doc,
+            session: &mut session.state,
             frame: RenderFrame {
                 base: Transform::identity(),
                 origin: (0.0, 0.0),

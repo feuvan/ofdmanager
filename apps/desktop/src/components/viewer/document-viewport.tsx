@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { LoaderCircle, TriangleAlert } from "lucide-react";
 
+import { TextLayer } from "@/components/viewer/text-layer";
 import { renderPage } from "@/lib/tauri";
 import { useViewerStore } from "@/stores/viewer-store";
 
@@ -70,13 +71,7 @@ export function DocumentViewport() {
   const page = document?.pages[pageIndex];
   const pageWidth = ((page?.widthMm ?? 210) / MM_PER_INCH) * CSS_DPI;
   const pageHeight = ((page?.heightMm ?? 297) / MM_PER_INCH) * CSS_DPI;
-  const scale = getScale(
-    fitMode,
-    zoom,
-    size,
-    pageWidth,
-    pageHeight,
-  );
+  const scale = getScale(fitMode, zoom, size, pageWidth, pageHeight);
 
   useEffect(() => {
     if (fitMode) {
@@ -86,7 +81,7 @@ export function DocumentViewport() {
 
   const renderDpi = useMemo(() => {
     const density = Math.min(window.devicePixelRatio || 1, 2);
-    const target = Math.min(240, Math.max(72, CSS_DPI * scale * density));
+    const target = Math.min(360, Math.max(72, CSS_DPI * scale * density));
     return Math.round(target / 12) * 12;
   }, [scale]);
 
@@ -130,10 +125,12 @@ export function DocumentViewport() {
         .catch((error: unknown) => {
           if (!cancelled) {
             setRendering(false);
-            setRenderError(error instanceof Error ? error.message : String(error));
+            setRenderError(
+              error instanceof Error ? error.message : String(error),
+            );
           }
         });
-    }, 100);
+    }, 80);
 
     return () => {
       cancelled = true;
@@ -173,14 +170,23 @@ export function DocumentViewport() {
               src={source}
               alt={`第 ${pageIndex + 1} 页`}
               draggable={false}
-              className="h-full w-full select-none object-fill"
+              className="pointer-events-none h-full w-full select-none object-fill"
             />
           ) : (
             <div className="h-full w-full bg-white" />
           )}
 
+          {/* 1:1 selectable text & search highlight overlay */}
+          <TextLayer
+            filePath={document.filePath}
+            pageIndex={pageIndex}
+            widthMm={page.widthMm}
+            heightMm={page.heightMm}
+            scale={scale}
+          />
+
           {rendering && (
-            <div className="absolute right-3 bottom-3 flex items-center gap-2 rounded-lg border border-border/70 bg-background/90 px-2.5 py-1.5 text-[11px] text-muted-foreground shadow-sm backdrop-blur">
+            <div className="pointer-events-none absolute right-3 bottom-3 flex items-center gap-2 rounded-lg border border-border/70 bg-background/90 px-2.5 py-1.5 text-[11px] text-muted-foreground shadow-sm backdrop-blur">
               <LoaderCircle className="size-3.5 animate-spin" />
               正在渲染
             </div>

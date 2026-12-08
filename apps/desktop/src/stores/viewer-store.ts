@@ -1,19 +1,29 @@
 import { create } from "zustand";
 
 import {
-  closeDocument as closeDocumentCommand,
+  cancelExportJob,
   chooseDocument,
-  choosePdfDestination,
-  exportBatchDocumentPdf,
+  chooseExportDestination,
+  chooseMultipleDocuments,
+  chooseOutputDirectory,
+  closeDocument as closeDocumentCommand,
   exportDocumentPdf,
+  exportVerificationReport,
   openDocument,
   openLaunchDocument,
-  type BatchExportProgress,
+  printDocument,
+  searchDocumentText,
+  startBatchExport,
+  verifyDocument,
+  type BatchItemStatus,
+  type BatchItemUpdate,
+  type ConflictPolicy,
   type DocumentSummary,
+  type ExportMode,
   type ExportProgress,
   type ExportResult,
+  type SearchHitDto,
   type SignatureReport,
-  verifyDocument,
 } from "@/lib/tauri";
 
 export const MIN_ZOOM = 0.4;
@@ -27,6 +37,16 @@ export function clampZoom(zoom: number) {
   return Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, zoom));
 }
 
+export interface BatchQueueItem {
+  inputPath: string;
+  fileName: string;
+  status: BatchItemStatus;
+  outputPath: string | null;
+  pageCount: number | null;
+  fileSize: number | null;
+  error: string | null;
+}
+
 interface ViewerState {
   document: DocumentSummary | null;
   pageIndex: number;
@@ -37,15 +57,44 @@ interface ViewerState {
   sidebarOpen: boolean;
   inspectorOpen: boolean;
   loading: boolean;
+  draggingFiles: boolean;
+
+  // Verification
   verifying: boolean;
   verification: SignatureReport[] | null;
+
+  // Search
+  searchOpen: boolean;
+  searchQuery: string;
+  searchCaseSensitive: boolean;
+  searching: boolean;
+  searchHits: SearchHitDto[];
+  activeHitIndex: number;
+
+  // Single export
+  exportDialogOpen: boolean;
   exporting: boolean;
+  activeExportJobId: string | null;
   exportProgress: ExportProgress | null;
   exportResult: ExportResult | null;
-  batchExporting: boolean;
-  batchExportProgress: BatchExportProgress | null;
-  batchExportResults: ExportResult[] | null;
+
+  // Printing
+  printing: boolean;
+
+  // Batch queue workbench
+  batchQueueOpen: boolean;
+  batchItems: BatchQueueItem[];
+  batchOutputDir: string | null;
+  batchConflictPolicy: ConflictPolicy;
+  batchDpi: number;
+  batchSearchable: boolean;
+  batchRunning: boolean;
+  batchJobId: string | null;
+
+  // Global error
   error: string | null;
+
+  // Actions
   initialize: () => Promise<void>;
   openPath: (path: string) => Promise<void>;
   closeDocument: () => Promise<void>;
@@ -60,22 +109,65 @@ interface ViewerState {
   setSidebarView: (view: SidebarView) => void;
   toggleSidebar: () => void;
   toggleInspector: () => void;
+  setDraggingFiles: (dragging: boolean) => void;
+
+  // Verification
   verify: () => Promise<void>;
-  exportPdf: (path: string) => Promise<void>;
-  exportBatchPdf: (paths: string[]) => Promise<void>;
+  exportReport: (format: "pdf" | "json") => Promise<void>;
+
+  // Search
+  openSearch: () => void;
+  closeSearch: () => void;
+  setSearchQuery: (query: string) => void;
+  toggleSearchCaseSensitive: () => void;
+  runSearch: (query?: string) => Promise<void>;
+  nextSearchHit: () => void;
+  prevSearchHit: () => void;
+
+  // Single export & print
+  openExportDialog: () => void;
+  closeExportDialog: () => void;
+  runExport: (options: {
+    mode: ExportMode;
+    dpi: number;
+    quality: number;
+    pageRange: string | null;
+  }) => Promise<void>;
+  cancelCurrentExport: () => Promise<void>;
   setExportProgress: (progress: ExportProgress) => void;
-  setBatchExportProgress: (progress: BatchExportProgress) => void;
   clearExportResult: () => void;
-  clearBatchExportResults: () => void;
+  printCurrentDocument: () => Promise<void>;
+
+  // Batch queue workbench
+  openBatchQueue: (initialPaths?: string[]) => void;
+  closeBatchQueue: () => void;
+  addBatchFiles: (paths: string[]) => void;
+  pickBatchFiles: () => Promise<void>;
+  pickBatchOutputDir: () => Promise<void>;
+  clearBatchOutputDir: () => void;
+  removeBatchItem: (index: number) => void;
+  clearCompletedBatchItems: () => void;
+  setBatchConflictPolicy: (policy: ConflictPolicy) => void;
+  setBatchDpi: (dpi: number) => void;
+  setBatchSearchable: (searchable: boolean) => void;
+  startBatchQueue: () => Promise<void>;
+  retryFailedBatchItems: () => Promise<void>;
+  cancelBatchQueue: () => Promise<void>;
+  applyBatchItemUpdate: (update: BatchItemUpdate) => void;
+
   handleDroppedFiles: (paths: string[]) => Promise<void>;
   openSelectedDocument: () => Promise<void>;
-  exportCurrentPdf: () => Promise<void>;
   setError: (error: unknown) => void;
   clearError: () => void;
 }
 
 function errorMessage(error: unknown) {
   return error instanceof Error ? error.message : String(error);
+}
+
+function fileNameFromPath(path: string) {
+  const parts = path.split(/[/\\]/);
+  return parts[parts.length - 1] || path;
 }
 
 function ofdPaths(paths: string[]) {
@@ -85,6 +177,12 @@ function ofdPaths(paths: string[]) {
 }
 
 let operationGeneration = 0;
+let searchGeneration = 0;
+let jobCounter = 0;
+
+function nextJobId(prefix: string) {
+  return `${prefix}-${Date.now()}-${++jobCounter}`;
+}
 
 export const useViewerStore = create<ViewerState>((set, get) => ({
   document: null,
@@ -96,30 +194,59 @@ export const useViewerStore = create<ViewerState>((set, get) => ({
   sidebarOpen: true,
   inspectorOpen: true,
   loading: false,
+  draggingFiles: false,
+
   verifying: false,
   verification: null,
+
+  searchOpen: false,
+  searchQuery: "",
+  searchCaseSensitive: false,
+  searching: false,
+  searchHits: [],
+  activeHitIndex: -1,
+
+  exportDialogOpen: false,
   exporting: false,
+  activeExportJobId: null,
   exportProgress: null,
   exportResult: null,
-  batchExporting: false,
-  batchExportProgress: null,
-  batchExportResults: null,
+
+  printing: false,
+
+  batchQueueOpen: false,
+  batchItems: [],
+  batchOutputDir: null,
+  batchConflictPolicy: "rename",
+  batchDpi: 300,
+  batchSearchable: true,
+  batchRunning: false,
+  batchJobId: null,
+
   error: null,
 
+  setDraggingFiles: (draggingFiles) => set({ draggingFiles }),
+
   handleDroppedFiles: async (paths) => {
-    const droppedPaths = ofdPaths(paths);
-    if (
-      droppedPaths.length === 0 ||
-      get().exporting ||
-      get().batchExporting
-    ) {
+    if (paths.length === 0) {
       return;
     }
-    if (droppedPaths.length === 1) {
-      await get().openPath(droppedPaths[0]);
-    } else {
-      await get().exportBatchPdf(droppedPaths);
+    const valid = ofdPaths(paths);
+    if (valid.length === 0) {
+      set({ error: "仅支持打开或转换 .ofd 版式文档。" });
+      return;
     }
+    if (valid.length === 1 && !get().batchQueueOpen) {
+      if (get().exporting) {
+        set({ error: "正在导出文档，请等待完成或取消后再打开新文件。" });
+        return;
+      }
+      await get().openPath(valid[0]);
+      return;
+    }
+    // Multiple OFD files (or dropped while batch queue is open): open the
+    // batch workbench instead of silently overwriting source directories!
+    get().openBatchQueue(valid);
   },
 
   openSelectedDocument: async () => {
@@ -156,12 +283,16 @@ export const useViewerStore = create<ViewerState>((set, get) => ({
 
   openPath: async (path) => {
     const generation = ++operationGeneration;
+    ++searchGeneration;
     set({
       loading: true,
-      exporting: false,
-      exportProgress: null,
-      error: null,
+      verifying: false,
       verification: null,
+      searchHits: [],
+      activeHitIndex: -1,
+      searching: false,
+      exportDialogOpen: false,
+      error: null,
     });
     try {
       const document = await openDocument(path);
@@ -175,7 +306,6 @@ export const useViewerStore = create<ViewerState>((set, get) => ({
         fitScale: 1,
         fitMode: "page",
         exportResult: null,
-        batchExportResults: null,
         loading: false,
       });
     } catch (error) {
@@ -188,6 +318,7 @@ export const useViewerStore = create<ViewerState>((set, get) => ({
 
   closeDocument: async () => {
     ++operationGeneration;
+    ++searchGeneration;
     try {
       await closeDocumentCommand();
       set({
@@ -196,13 +327,15 @@ export const useViewerStore = create<ViewerState>((set, get) => ({
         zoom: 1,
         fitScale: 1,
         fitMode: "page",
+        verifying: false,
         verification: null,
-        exporting: false,
-        exportProgress: null,
+        searchOpen: false,
+        searchQuery: "",
+        searchHits: [],
+        activeHitIndex: -1,
+        searching: false,
+        exportDialogOpen: false,
         exportResult: null,
-        batchExporting: false,
-        batchExportProgress: null,
-        batchExportResults: null,
         error: null,
       });
     } catch (error) {
@@ -259,96 +392,391 @@ export const useViewerStore = create<ViewerState>((set, get) => ({
     }
   },
 
-  exportPdf: async (path) => {
-    if (get().batchExporting) {
+  exportReport: async (format) => {
+    const doc = get().document;
+    if (!doc) {
       return;
     }
-    const generation = operationGeneration;
-    set({
-      exporting: true,
-      exportProgress: { current: 0, total: get().document?.pageCount ?? 0 },
-      exportResult: null,
-      batchExportResults: null,
-      error: null,
-    });
     try {
-      const exportResult = await exportDocumentPdf(path);
-      if (generation !== operationGeneration) {
+      const dest = await chooseExportDestination(
+        doc.fileName,
+        format,
+        "-验签报告",
+      );
+      if (!dest) {
         return;
       }
-      set({ exporting: false, exportProgress: null, exportResult });
+      const result = await exportVerificationReport(dest, format);
+      set({ exportResult: result });
     } catch (error) {
+      set({ error: errorMessage(error) });
+    }
+  },
+
+  openSearch: () => {
+    if (!get().document) {
+      return;
+    }
+    set({ searchOpen: true });
+  },
+
+  closeSearch: () => {
+    ++searchGeneration;
+    set({
+      searchOpen: false,
+      searching: false,
+      searchHits: [],
+      activeHitIndex: -1,
+    });
+  },
+
+  setSearchQuery: (searchQuery) => set({ searchQuery }),
+
+  toggleSearchCaseSensitive: () => {
+    const next = !get().searchCaseSensitive;
+    set({ searchCaseSensitive: next });
+    if (get().searchQuery.trim().length > 0) {
+      void get().runSearch();
+    }
+  },
+
+  runSearch: async (overrideQuery) => {
+    const query = (overrideQuery ?? get().searchQuery).trim();
+    if (!get().document || query.length === 0) {
+      ++searchGeneration;
+      set({ searchHits: [], activeHitIndex: -1, searching: false });
+      return;
+    }
+    const gen = ++searchGeneration;
+    const docGen = operationGeneration;
+    set({ searching: true, error: null });
+    try {
+      const hits = await searchDocumentText(query, get().searchCaseSensitive);
+      if (gen !== searchGeneration || docGen !== operationGeneration) {
+        return;
+      }
+      if (hits.length === 0) {
+        set({ searching: false, searchHits: [], activeHitIndex: -1 });
+        return;
+      }
+      const currentPage = get().pageIndex;
+      const firstOnOrAfter = hits.findIndex((h) => h.pageIndex >= currentPage);
+      const activeIdx = firstOnOrAfter >= 0 ? firstOnOrAfter : 0;
+      set({
+        searching: false,
+        searchHits: hits,
+        activeHitIndex: activeIdx,
+        pageIndex: hits[activeIdx].pageIndex,
+      });
+    } catch (error) {
+      if (gen !== searchGeneration) {
+        return;
+      }
+      set({ searching: false, error: errorMessage(error) });
+    }
+  },
+
+  nextSearchHit: () => {
+    const { searchHits, activeHitIndex } = get();
+    if (searchHits.length === 0) {
+      return;
+    }
+    const next = (activeHitIndex + 1) % searchHits.length;
+    set({ activeHitIndex: next, pageIndex: searchHits[next].pageIndex });
+  },
+
+  prevSearchHit: () => {
+    const { searchHits, activeHitIndex } = get();
+    if (searchHits.length === 0) {
+      return;
+    }
+    const prev = (activeHitIndex - 1 + searchHits.length) % searchHits.length;
+    set({ activeHitIndex: prev, pageIndex: searchHits[prev].pageIndex });
+  },
+
+  openExportDialog: () => {
+    if (!get().document || get().exporting) {
+      return;
+    }
+    set({ exportDialogOpen: true });
+  },
+
+  closeExportDialog: () => set({ exportDialogOpen: false }),
+
+  runExport: async ({ mode, dpi, quality, pageRange }) => {
+    const doc = get().document;
+    if (!doc || get().exporting) {
+      return;
+    }
+    const ext = mode === "png" ? "png" : "pdf";
+    const suffix = mode === "png" ? `-p${get().pageIndex + 1}` : "";
+    let destination: string | null = null;
+    try {
+      destination = await chooseExportDestination(doc.fileName, ext, suffix);
+    } catch (error) {
+      set({ error: errorMessage(error) });
+      return;
+    }
+    if (!destination) {
+      return;
+    }
+
+    const jobId = nextJobId("export");
+    const generation = operationGeneration;
+    set({
+      exportDialogOpen: false,
+      exporting: true,
+      activeExportJobId: jobId,
+      exportProgress: {
+        jobId,
+        current: 0,
+        total: mode === "png" ? 1 : doc.pageCount,
+      },
+      exportResult: null,
+      error: null,
+    });
+
+    try {
+      const exportResult = await exportDocumentPdf({
+        jobId,
+        path: destination,
+        dpi,
+        quality,
+        mode,
+        pageRange: mode === "png" ? null : pageRange,
+        pageIndex: mode === "png" ? get().pageIndex : null,
+      });
       if (generation !== operationGeneration) {
         return;
       }
       set({
         exporting: false,
+        activeExportJobId: null,
         exportProgress: null,
-        error: errorMessage(error),
-      });
-    }
-  },
-
-  exportBatchPdf: async (paths) => {
-    if (
-      paths.length === 0 ||
-      get().exporting ||
-      get().batchExporting
-    ) {
-      return;
-    }
-    set({
-      batchExporting: true,
-      batchExportProgress: { current: 0, total: paths.length, fileName: "" },
-      batchExportResults: null,
-      error: null,
-    });
-    try {
-      const batchExportResults = await exportBatchDocumentPdf(paths);
-      set({
-        batchExporting: false,
-        batchExportProgress: null,
-        batchExportResults,
+        exportResult,
       });
     } catch (error) {
+      if (generation !== operationGeneration) {
+        return;
+      }
+      const msg = errorMessage(error);
       set({
-        batchExporting: false,
-        batchExportProgress: null,
-        error: errorMessage(error),
+        exporting: false,
+        activeExportJobId: null,
+        exportProgress: null,
+        error: msg.includes("已取消") ? null : msg,
       });
     }
   },
 
-  exportCurrentPdf: async () => {
-    if (get().batchExporting) {
-      return;
-    }
-    const document = get().document;
-    if (!document) {
+  cancelCurrentExport: async () => {
+    const jobId = get().activeExportJobId;
+    if (!jobId) {
       return;
     }
     try {
-      const path = await choosePdfDestination(document.fileName);
-      if (path) {
-        await get().exportPdf(path);
+      await cancelExportJob(jobId);
+    } catch {
+      // Ignore cancellation race if job just finished.
+    }
+  },
+
+  setExportProgress: (progress) => {
+    if (get().exporting && get().activeExportJobId === progress.jobId) {
+      set({ exportProgress: progress });
+    }
+  },
+
+  clearExportResult: () => set({ exportResult: null }),
+
+  printCurrentDocument: async () => {
+    if (!get().document || get().printing) {
+      return;
+    }
+    set({ printing: true, error: null });
+    try {
+      await printDocument(null, 300);
+      set({ printing: false });
+    } catch (error) {
+      set({ printing: false, error: errorMessage(error) });
+    }
+  },
+
+  openBatchQueue: (initialPaths) => {
+    set({ batchQueueOpen: true });
+    if (initialPaths && initialPaths.length > 0) {
+      get().addBatchFiles(initialPaths);
+    }
+  },
+
+  closeBatchQueue: () => {
+    if (get().batchRunning) {
+      return;
+    }
+    set({ batchQueueOpen: false });
+  },
+
+  addBatchFiles: (paths) => {
+    const valid = ofdPaths(paths);
+    if (valid.length === 0) {
+      return;
+    }
+    set((state) => {
+      const existing = new Set(state.batchItems.map((i) => i.inputPath));
+      const added: BatchQueueItem[] = valid
+        .filter((p) => !existing.has(p))
+        .map((inputPath) => ({
+          inputPath,
+          fileName: fileNameFromPath(inputPath),
+          status: "queued",
+          outputPath: null,
+          pageCount: null,
+          fileSize: null,
+          error: null,
+        }));
+      return { batchItems: [...state.batchItems, ...added] };
+    });
+  },
+
+  pickBatchFiles: async () => {
+    try {
+      const paths = await chooseMultipleDocuments();
+      get().addBatchFiles(paths);
+    } catch (error) {
+      set({ error: errorMessage(error) });
+    }
+  },
+
+  pickBatchOutputDir: async () => {
+    try {
+      const dir = await chooseOutputDirectory();
+      if (dir) {
+        set({ batchOutputDir: dir });
       }
     } catch (error) {
       set({ error: errorMessage(error) });
     }
   },
 
-  setExportProgress: (exportProgress) => {
-    if (get().exporting) {
-      set({ exportProgress });
+  clearBatchOutputDir: () => set({ batchOutputDir: null }),
+
+  removeBatchItem: (index) => {
+    if (get().batchRunning) {
+      return;
+    }
+    set((state) => ({
+      batchItems: state.batchItems.filter((_, i) => i !== index),
+    }));
+  },
+
+  clearCompletedBatchItems: () => {
+    if (get().batchRunning) {
+      return;
+    }
+    set((state) => ({
+      batchItems: state.batchItems.filter(
+        (i) => i.status !== "done" && i.status !== "skipped",
+      ),
+    }));
+  },
+
+  setBatchConflictPolicy: (batchConflictPolicy) => set({ batchConflictPolicy }),
+  setBatchDpi: (batchDpi) => set({ batchDpi }),
+  setBatchSearchable: (batchSearchable) => set({ batchSearchable }),
+
+  startBatchQueue: async () => {
+    const state = get();
+    if (state.batchRunning || state.batchItems.length === 0) {
+      return;
+    }
+    const jobId = nextJobId("batch");
+    const paths = state.batchItems.map((item) => item.inputPath);
+    set({
+      batchRunning: true,
+      batchJobId: jobId,
+      error: null,
+      batchItems: state.batchItems.map((item) => ({
+        ...item,
+        status: "queued",
+        error: null,
+      })),
+    });
+
+    try {
+      await startBatchExport({
+        jobId,
+        paths,
+        outputDir: state.batchOutputDir,
+        conflictPolicy: state.batchConflictPolicy,
+        dpi: state.batchDpi,
+        quality: 92,
+        searchable: state.batchSearchable,
+      });
+    } catch (error) {
+      set({ error: errorMessage(error) });
+    } finally {
+      set({ batchRunning: false, batchJobId: null });
     }
   },
-  setBatchExportProgress: (batchExportProgress) => {
-    if (get().batchExporting) {
-      set({ batchExportProgress });
+
+  retryFailedBatchItems: async () => {
+    const state = get();
+    if (state.batchRunning) {
+      return;
+    }
+    const failedPaths = state.batchItems
+      .filter((i) => i.status === "failed" || i.status === "cancelled")
+      .map((i) => i.inputPath);
+    if (failedPaths.length === 0) {
+      return;
+    }
+    set({
+      batchItems: failedPaths.map((inputPath) => ({
+        inputPath,
+        fileName: fileNameFromPath(inputPath),
+        status: "queued",
+        outputPath: null,
+        pageCount: null,
+        fileSize: null,
+        error: null,
+      })),
+    });
+    await get().startBatchQueue();
+  },
+
+  cancelBatchQueue: async () => {
+    const jobId = get().batchJobId;
+    if (!jobId) {
+      return;
+    }
+    try {
+      await cancelExportJob(jobId);
+    } catch {
+      // Ignore cancellation race.
     }
   },
-  clearExportResult: () => set({ exportResult: null }),
-  clearBatchExportResults: () => set({ batchExportResults: null }),
+
+  applyBatchItemUpdate: (update) => {
+    if (get().batchJobId !== update.jobId) {
+      return;
+    }
+    set((state) => {
+      const next = [...state.batchItems];
+      if (update.index >= 0 && update.index < next.length) {
+        next[update.index] = {
+          inputPath: update.inputPath,
+          fileName: update.fileName,
+          status: update.status,
+          outputPath: update.outputPath,
+          pageCount: update.pageCount,
+          fileSize: update.fileSize,
+          error: update.error,
+        };
+      }
+      return { batchItems: next };
+    });
+  },
+
   setError: (error) => set({ error: errorMessage(error) }),
   clearError: () => set({ error: null }),
 }));

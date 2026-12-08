@@ -56,13 +56,15 @@ pub struct Document {
 }
 
 /// A signature entry (GB/T 33190 §18.2 `Signature.xml`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Signature {
     /// `Signatures/Signature/@ID`.
     pub id: String,
     /// `@Type`: a security seal (`Seal`, default) or a pure digital signature
     /// (`Sign`).
     pub sig_type: SignatureType,
+    /// Normalized in-package path of `Signature.xml` (`Signatures/Signature/@BaseLoc`).
+    pub base_loc: String,
     /// `SignedInfo/Provider/@ProviderName` — the signing component.
     pub provider: Option<String>,
     /// `SignedInfo/SignatureMethod` — signature algorithm OID (e.g. SM2-SM3).
@@ -71,14 +73,19 @@ pub struct Signature {
     pub signature_date_time: Option<String>,
     /// `SignedInfo/References` — the protected files and their digests.
     pub references: Vec<SignReference>,
-    /// `SignedValue` — path to the signature-value file (CMS/SES).
+    /// Raw `SignedValue` text as declared in `Signature.xml`.
     pub signed_value: Option<String>,
+    /// Normalized in-package path to the `SignedValue` file (resolved against `Signature.xml`).
+    pub signed_value_loc: Option<String>,
+    /// Normalized in-package path to `Seal/BaseLoc`, if declared.
+    pub seal_loc: Option<String>,
 }
 
 /// `Signature/@Type` (§18.1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SignatureType {
     /// Security electronic seal (carries a stamp picture).
+    #[default]
     Seal,
     /// Pure digital signature (no visual seal).
     Sign,

@@ -12,29 +12,33 @@ use crate::model::Font;
 
 /// Family names tried, in order, when an OFD font has no embedded file and its
 /// declared family cannot be matched directly. Aimed at CJK coverage across
-/// macOS / Windows / Linux.
+/// macOS / Windows / Linux and bundled SIL OFL 1.1 Noto SC fallbacks.
 const CJK_FALLBACKS: &[&str] = &[
     "Songti SC",
     "STSong",
     "SimSun",
+    "Noto Serif SC",
+    "Noto Serif CJK SC",
+    "Source Han Serif SC",
     "PingFang SC",
     "Heiti SC",
     "STHeiti",
     "Microsoft YaHei",
+    "Noto Sans SC",
     "Noto Sans CJK SC",
-    "Noto Serif CJK SC",
     "Source Han Sans SC",
-    "Source Han Serif SC",
     "WenQuanYi Micro Hei",
     "Arial Unicode MS",
 ];
 
 /// Cross-platform aliases for the common Chinese system fonts. An OFD names a
 /// font like 宋体 / SimSun; the real installed family differs by platform
-/// (Songti SC on macOS, SimSun on Windows, Source Han on Linux). Each group
-/// lists equivalent family names; resolving any member tries all the others.
+/// (Songti SC on macOS, SimSun on Windows, Noto Serif SC in OFL bundles). Each
+/// group lists equivalent family names; resolving any member tries the exact
+/// declared name FIRST (preserving local OS exact fonts on Windows/macOS), and
+/// only then falls back to aliases.
 const FONT_ALIAS_GROUPS: &[&[&str]] = &[
-    // 宋体 (Song / serif)
+    // 宋体 / 小标宋 (Song / serif)
     &[
         "宋体",
         "SimSun",
@@ -42,6 +46,13 @@ const FONT_ALIAS_GROUPS: &[&[&str]] = &[
         "STSong",
         "Songti SC",
         "Song",
+        "小标宋",
+        "方正小标宋简体",
+        "方正小标宋_GBK",
+        "FZXBSJW",
+        "FZXiaoBiaoSong-B05S",
+        "FZShuSong-Z01",
+        "Noto Serif SC",
         "Noto Serif CJK SC",
         "Source Han Serif SC",
     ],
@@ -52,6 +63,7 @@ const FONT_ALIAS_GROUPS: &[&[&str]] = &[
         "STHeiti",
         "Heiti SC",
         "Hei",
+        "Noto Sans SC",
         "Noto Sans CJK SC",
         "Source Han Sans SC",
     ],
@@ -64,6 +76,9 @@ const FONT_ALIAS_GROUPS: &[&[&str]] = &[
         "STKaiti",
         "Kaiti SC",
         "Kai",
+        "LXGW WenKai",
+        "LXGW WenKai Lite",
+        "Noto Serif SC",
     ],
     // 仿宋 (FangSong)
     &[
@@ -73,6 +88,9 @@ const FONT_ALIAS_GROUPS: &[&[&str]] = &[
         "FangSong_GB2312",
         "STFangsong",
         "Fangsong SC",
+        "Zhuque Fangsong",
+        "朱雀仿宋",
+        "Noto Serif SC",
     ],
     // 微软雅黑 / 苹方 (modern UI sans)
     &[
@@ -81,9 +99,11 @@ const FONT_ALIAS_GROUPS: &[&[&str]] = &[
         "PingFang SC",
         "苹方",
         "Heiti SC",
+        "Noto Sans SC",
+        "Noto Sans CJK SC",
     ],
     // 等线 / 中易宋体 misc
-    &["等线", "DengXian"],
+    &["等线", "DengXian", "Noto Sans SC"],
 ];
 
 /// Return candidate family names to try for `family`: the name itself, then any
@@ -111,6 +131,35 @@ fn resolution_candidates(family: &str) -> Vec<(String, bool)> {
         .collect()
 }
 
+/// Standard OFL bundled fallback font filenames expected by hosts and tests.
+pub const BUNDLED_OFL_FONTS: &[&str] = &[
+    "NotoSerifSC-Regular.otf",
+    "NotoSerifSC-Bold.otf",
+    "NotoSansSC-Regular.otf",
+    "NotoSansSC-Bold.otf",
+];
+
+/// How a declared OFD font resource resolved against embedded + host fonts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FontResolutionKind {
+    /// Used the font bytes embedded directly inside the OFD package.
+    Embedded,
+    /// Matched the exact declared family name from host/local fonts.
+    ExactDeclared,
+    /// Substituted with an alias or generic fallback family.
+    Substituted { resolved_family: String },
+    /// No usable font face was available.
+    Missing,
+}
+
+/// Resolution diagnostic for one declared [`Font`] in a document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FontResolutionInfo {
+    pub font_id: u64,
+    pub declared_family: String,
+    pub kind: FontResolutionKind,
+}
+
 /// A resolved face: owned font bytes plus the face index within a collection,
 /// and (for CID-keyed CFFs) a CID → GID map for `CGTransform` glyph ids.
 #[derive(Clone)]
@@ -128,6 +177,8 @@ pub struct ResolvedFont {
     /// renderer synthesizes an oblique outline only in this case, avoiding a
     /// second shear when an italic/oblique face was selected.
     pub synthetic_italic: bool,
+    /// Chosen family name when resolved from host/bundled fallback fonts.
+    pub resolved_family: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -251,6 +302,40 @@ impl FontResolver {
         self.resolve_styled(font_id, 400, false)
     }
 
+    /// Inspect how every font declared in `fonts` resolves against embedded and
+    /// host-supplied faces without mutating render state.
+    pub fn inspect_fonts(&mut self, fonts: &[Font]) -> Vec<FontResolutionInfo> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for f in fonts {
+            if !seen.insert(f.id) {
+                continue;
+            }
+            let declared_family = f.family().to_string();
+            let kind = match self.by_id.get(&f.id) {
+                Some(FontSource::Embedded(..)) => FontResolutionKind::Embedded,
+                Some(FontSource::Named(_)) => match self.resolve(f.id) {
+                    Some(resolved) if resolved.trusted_glyph_ids => {
+                        FontResolutionKind::ExactDeclared
+                    }
+                    Some(resolved) => FontResolutionKind::Substituted {
+                        resolved_family: resolved
+                            .resolved_family
+                            .unwrap_or_else(|| "fallback".to_string()),
+                    },
+                    None => FontResolutionKind::Missing,
+                },
+                None => FontResolutionKind::Missing,
+            };
+            out.push(FontResolutionInfo {
+                font_id: f.id,
+                declared_family,
+                kind,
+            });
+        }
+        out
+    }
+
     /// Resolve a font for a text object's `Weight` and `Italic` attributes.
     pub(crate) fn resolve_styled(
         &mut self,
@@ -281,6 +366,7 @@ impl FontResolver {
                     cid_to_gid: cid_to_gid.clone(),
                     trusted_glyph_ids: true,
                     synthetic_italic: text_style.italic && !face_is_italic,
+                    resolved_family: None,
                 });
             }
             FontSource::Named(descriptor) => descriptor,
@@ -464,7 +550,17 @@ fn family_is_cjk(family: &str) -> bool {
         .iter()
         .any(|candidate| candidate.eq_ignore_ascii_case(family))
         || [
-            "cjk", "simsun", "simhei", "songti", "heiti", "yahei", "pingfang",
+            "cjk",
+            "simsun",
+            "simhei",
+            "songti",
+            "heiti",
+            "yahei",
+            "pingfang",
+            "noto serif sc",
+            "noto sans sc",
+            "wenkai",
+            "fangsong",
         ]
         .iter()
         .any(|marker| family.to_ascii_lowercase().contains(marker))
@@ -524,6 +620,7 @@ fn face_bytes(
     requested_italic: bool,
 ) -> Option<ResolvedFont> {
     let face = db.face(id)?;
+    let resolved_family = face.families.first().map(|(name, _)| name.clone());
     Some(ResolvedFont {
         data: data.get(&id)?.clone(),
         index: face.index,
@@ -532,6 +629,7 @@ fn face_bytes(
         cid_to_gid: None,
         trusted_glyph_ids: trusted,
         synthetic_italic: requested_italic && face.style == fontdb::Style::Normal,
+        resolved_family,
     })
 }
 

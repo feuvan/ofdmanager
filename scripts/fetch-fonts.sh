@@ -1,27 +1,43 @@
 #!/usr/bin/env bash
-# Fetch the deterministic CJK fallback fonts (the Windows core fonts that
-# ofd.js bundles). These give cross-platform rendering that matches the major
-# OFD implementations when a document does not embed its fonts.
+# Fetch deterministic SIL OFL 1.1 CJK fallback fonts (Google Noto CJK SC).
+# These provide legally redistributable cross-platform rendering when an OFD
+# document does not embed its fonts and the local OS does not have the exact
+# declared font installed.
 #
-# Not committed to the repo (size + licensing). Run once after cloning.
+# Not committed to git (size). Run once after cloning.
 set -euo pipefail
 
 dest="$(cd "$(dirname "$0")/.." && pwd)/crates/ofd-core/assets/fonts"
-base="https://raw.githubusercontent.com/DLTech21/ofd.js/js/src/assets"
+base="https://raw.githubusercontent.com/notofonts/noto-cjk/main"
 mkdir -p "$dest"
 
-for f in SIMFANG.TTF simhei.ttf simkai.ttf simsun.ttf xbst.ttf; do
-  echo "fetching $f"
-  case "$f" in
-    SIMFANG.TTF) expected="3e2d44b01c9a248a61bedae4f15c8aae501328b1f7adfe6e111a5da5aa5c5104" ;;
-    simhei.ttf) expected="aa4560dd8fe5645745fed3ffa301c3ca4d6c03cbd738145b613303961ba733b8" ;;
-    simkai.ttf) expected="9dd76f7ab430edd091db24c3f18e71410325c1414141aad5fe67947873ffba06" ;;
-    simsun.ttf) expected="ca4da082cd970f0c8abaa79f213ddcbc475f7b5afabcb81b385998f9ebfbb53f" ;;
-    xbst.ttf) expected="c52d577dd3aa719ef5fb9ff2043b7f7ca36fae468ef34a47628a3a555d006a49" ;;
-  esac
-  tmp="$dest/.$f.tmp"
-  curl --fail --location --silent --show-error --retry 3 --max-time 120 \
-    --output "$tmp" "$base/$f"
+# Remove any legacy non-redistributable font files from older checkouts.
+rm -f "$dest/SIMFANG.TTF" "$dest/simhei.ttf" "$dest/simkai.ttf" "$dest/simsun.ttf" "$dest/xbst.ttf"
+
+for spec in \
+  "NotoSerifSC-Regular.otf|Serif/SubsetOTF/SC/NotoSerifSC-Regular.otf|e8f396decc1f0963a016a989c3d8852e863d1350996f573860a80767c83a1cd3" \
+  "NotoSerifSC-Bold.otf|Serif/SubsetOTF/SC/NotoSerifSC-Bold.otf|24693d48bdb9152f0a06b02af625638a1097abd6de4010ebba027f6e82710527" \
+  "NotoSansSC-Regular.otf|Sans/SubsetOTF/SC/NotoSansSC-Regular.otf|faa6c9df652116dde789d351359f3d7e5d2285a2b2a1f04a2d7244df706d5ea9" \
+  "NotoSansSC-Bold.otf|Sans/SubsetOTF/SC/NotoSansSC-Bold.otf|c6cb5a93abaa9edc8ee7463b7ebb7f42d618d40e6ed2f7a5371c97b0b64767c0" \
+  "OFL-1.1.txt|Serif/LICENSE|6a73f9541c2de74158c0e7cf6b0a58ef774f5a780bf191f2d7ec9cc53efe2bf2"
+do
+  IFS='|' read -r name rel expected <<< "$spec"
+  target="$dest/$name"
+  if [[ -f "$target" ]]; then
+    if command -v sha256sum >/dev/null 2>&1; then
+      existing="$(sha256sum "$target" | awk '{print $1}')"
+    else
+      existing="$(shasum -a 256 "$target" | awk '{print $1}')"
+    fi
+    if [[ "$existing" == "$expected" ]]; then
+      echo "verified $name (cached)"
+      continue
+    fi
+  fi
+  echo "fetching $name"
+  tmp="$dest/.$name.tmp"
+  curl --fail --location --silent --show-error --retry 3 --max-time 180 \
+    --output "$tmp" "$base/$rel"
   if command -v sha256sum >/dev/null 2>&1; then
     actual="$(sha256sum "$tmp" | awk '{print $1}')"
   else
@@ -29,9 +45,9 @@ for f in SIMFANG.TTF simhei.ttf simkai.ttf simsun.ttf xbst.ttf; do
   fi
   if [[ "$actual" != "$expected" ]]; then
     rm -f "$tmp"
-    echo "checksum mismatch for $f" >&2
+    echo "checksum mismatch for $name (got $actual, expected $expected)" >&2
     exit 1
   fi
-  mv "$tmp" "$dest/$f"
+  mv "$tmp" "$target"
 done
-echo "done -> $dest"
+echo "done -> $dest (SIL OFL 1.1)"

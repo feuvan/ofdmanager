@@ -3,9 +3,12 @@ name = "ofd-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Native CLI for ofd-core: render OFD pages to PNG for regression fixtures."
 
 [dependencies]
 ofd-core = { path = "../ofd-core" }
-image.workspace = true
+ofd-pdf = { path = "../ofd-pdf" }
+clap.workspace = true
 fontdb = { workspace = true, features = ["fs", "memmap", "fontconfig"] }
+image.workspace = true
+serde.workspace = true
+serde_json.workspace = true

@@ -12,12 +12,20 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 [build-dependencies]
 tauri-build = { version = "2.5.3", features = [] }
 
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1"
+
 [dependencies]
 ofd-core = { path = "../../../crates/ofd-core" }
+ofd-pdf = { path = "../../../crates/ofd-pdf" }
 fontdb = { workspace = true, features = ["fs", "memmap", "fontconfig"] }
 image.workspace = true
+# Retained for image-only PDF compatibility alongside streaming ofd-pdf.
 printpdf = { version = "0.12.5", default-features = false, features = ["jpeg"] }
 serde = { version = "1", features = ["derive"] }
+serde_json.workspace = true
+sha2.workspace = true
+sm3.workspace = true
 tauri = { version = "2.11.5", features = [] }
 tauri-plugin-dialog = "2.7.2"
 tauri-plugin-opener = "2.5.4"

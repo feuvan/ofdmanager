@@ -24,6 +24,7 @@ pub mod parser;
 pub mod render;
 pub mod ses;
 pub mod sign;
+pub mod text;
 
 pub use error::{OfdError, Result};
 pub use model::{Document, OfdPackage};

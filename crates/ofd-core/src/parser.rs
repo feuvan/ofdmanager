@@ -905,11 +905,18 @@ fn parse_signatures(
         let signed_value = root
             .descendants()
             .find(|n| local(n) == "SignedValue")
-            .and_then(|n| n.text().map(|s| s.trim().to_string()));
+            .and_then(|n| n.text().map(|s| s.trim().to_string()))
+            .filter(|s| !s.is_empty());
+        let seal_loc = root
+            .descendants()
+            .find(|n| local(n) == "Seal")
+            .and_then(|s| child_text(s, "BaseLoc"))
+            .filter(|s| !s.is_empty());
 
         sigs.push(Signature {
             id,
             sig_type,
+            base_loc: base.clone(),
             provider: signed_info
                 .and_then(|si| child(si, "Provider"))
                 .and_then(|p| p.attribute("ProviderName"))
@@ -918,6 +925,8 @@ fn parse_signatures(
             signature_date_time: signed_info.and_then(|si| child_text(si, "SignatureDateTime")),
             references,
             signed_value: signed_value.clone(),
+            signed_value_loc: signed_value.as_deref().map(|loc| join(&sig_dir, loc)),
+            seal_loc: seal_loc.as_deref().map(|loc| join(&sig_dir, loc)),
         });
 
         // Only `Seal`-type signatures carry a renderable stamp picture (§18.1):
@@ -925,10 +934,6 @@ fn parse_signatures(
         if sig_type == SignatureType::Sign {
             continue;
         }
-        let seal_loc = root
-            .descendants()
-            .find(|n| local(n) == "Seal")
-            .and_then(|s| child_text(s, "BaseLoc"));
         let appearance = [seal_loc, signed_value]
             .into_iter()
             .flatten()

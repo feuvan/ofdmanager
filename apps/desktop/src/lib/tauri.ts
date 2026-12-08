@@ -1,4 +1,4 @@
-import { revealItemInDir } from "@tauri-apps/plugin-opener";
+import { openPath as openSystemPath, revealItemInDir } from "@tauri-apps/plugin-opener";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
@@ -14,6 +14,11 @@ export interface OutlineNode {
   title: string;
   pageIndex: number | null;
   children: OutlineNode[];
+}
+
+export interface FontSubstitution {
+  declaredFamily: string;
+  resolvedFamily: string;
 }
 
 export interface DocumentSummary {
@@ -34,8 +39,41 @@ export interface DocumentSummary {
   sealCount: number;
   annotationCount: number;
   warnings: string[];
+  fontSubstitutions: FontSubstitution[];
   pages: PageSummary[];
   outline: OutlineNode[];
+}
+
+export interface RectMm {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export interface TextSpanDto {
+  text: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  fontSizeMm: number;
+  vertical: boolean;
+}
+
+export interface PageTextDto {
+  pageIndex: number;
+  widthMm: number;
+  heightMm: number;
+  fullText: string;
+  spans: TextSpanDto[];
+}
+
+export interface SearchHitDto {
+  pageIndex: number;
+  lineIndex: number;
+  snippet: string;
+  rects: RectMm[];
 }
 
 export type DigestStatus =
@@ -53,31 +91,128 @@ export interface ReferenceReport {
   status: DigestStatus;
 }
 
+export interface CertificateInfo {
+  subjectCn: string | null;
+  subjectOrg: string | null;
+  subjectOu: string | null;
+  issuerCn: string | null;
+  issuerOrg: string | null;
+  serialHex: string;
+  notBefore: string;
+  notAfter: string;
+  publicKeyAlg: string;
+  selfSigned: boolean;
+}
+
+export interface SealMetadata {
+  version: number | null;
+  vid: string | null;
+  esId: string | null;
+  name: string | null;
+  validStart: string | null;
+  validEnd: string | null;
+}
+
+export type CryptoStatus =
+  | "verified"
+  | "dataHashMismatch"
+  | "signatureInvalid"
+  | "unsupportedAlgorithm"
+  | "missingSignedValue"
+  | "malformedSignedValue";
+
+export type TrustStatus =
+  | "trusted"
+  | "untrustedNoAnchor"
+  | "certInvalid"
+  | "noCertificate";
+
 export interface SignatureReport {
   id: string;
   signatureType: "seal" | "sign";
+  signatureXmlPath: string;
+  format: "sesV4" | "sesV1" | "cms" | "unknown";
   provider: string | null;
   signatureMethod: string | null;
   signatureDateTime: string | null;
   integrityOk: boolean;
+  dataHashOk: boolean | null;
+  cryptoStatus: CryptoStatus;
+  cryptoDetail: string | null;
+  sealCryptoStatus: CryptoStatus | null;
+  trustStatus: TrustStatus;
+  trustDetail: string | null;
+  signerCert: CertificateInfo | null;
+  sealInfo: SealMetadata | null;
   references: ReferenceReport[];
 }
 
 export interface ExportProgress {
+  jobId: string;
   current: number;
   total: number;
 }
 
-export interface BatchExportProgress {
-  current: number;
-  total: number;
-  fileName: string;
+export type ExportMode = "searchable" | "image" | "image-printpdf" | "png";
+
+export interface ExportPdfRequest {
+  jobId: string;
+  path: string;
+  dpi: number;
+  quality: number;
+  mode: ExportMode;
+  pageRange: string | null;
+  pageIndex: number | null;
 }
 
 export interface ExportResult {
   path: string;
   pageCount: number;
   fileSize: number;
+  dpi: number;
+  searchable: boolean;
+  mode: string;
+}
+
+export type ConflictPolicy = "rename" | "skip" | "overwrite";
+
+export interface BatchExportRequest {
+  jobId: string;
+  paths: string[];
+  outputDir: string | null;
+  conflictPolicy: ConflictPolicy;
+  dpi: number;
+  quality: number;
+  searchable: boolean;
+}
+
+export type BatchItemStatus =
+  | "queued"
+  | "running"
+  | "done"
+  | "skipped"
+  | "failed"
+  | "cancelled";
+
+export interface BatchItemUpdate {
+  jobId: string;
+  index: number;
+  inputPath: string;
+  fileName: string;
+  status: BatchItemStatus;
+  outputPath: string | null;
+  pageCount: number | null;
+  fileSize: number | null;
+  error: string | null;
+}
+
+export interface BatchExportSummary {
+  total: number;
+  succeeded: number;
+  skipped: number;
+  failed: number;
+  cancelled: boolean;
+  items: BatchItemUpdate[];
 }
 
 export function isTauriRuntime() {
@@ -90,8 +225,27 @@ export async function chooseDocument() {
     directory: false,
     filters: [{ name: "OFD 文档", extensions: ["ofd"] }],
   });
-
   return typeof path === "string" ? path : null;
+}
+
+export async function chooseMultipleDocuments() {
+  const selected = await open({
+    multiple: true,
+    directory: false,
+    filters: [{ name: "OFD 文档", extensions: ["ofd"] }],
+  });
+  if (Array.isArray(selected)) {
+    return selected.filter((p): p is string => typeof p === "string");
+  }
+  return typeof selected === "string" ? [selected] : [];
+}
+
+export async function chooseOutputDirectory() {
+  const selected = await open({
+    multiple: false,
+    directory: true,
+  });
+  return typeof selected === "string" ? selected : null;
 }
 
 export async function openDocument(path: string) {
@@ -111,33 +265,76 @@ export async function renderPage(pageIndex: number, dpi: number) {
     pageIndex,
     dpi,
   });
-  const buffer =
-    bytes instanceof Uint8Array ? bytes.slice().buffer : bytes;
+  const buffer = bytes instanceof Uint8Array ? bytes.slice().buffer : bytes;
   return new Blob([buffer as ArrayBuffer], { type: "image/png" });
+}
+
+export async function getPageText(pageIndex: number) {
+  return invoke<PageTextDto>("get_page_text", { pageIndex });
+}
+
+export async function searchDocumentText(
+  query: string,
+  caseSensitive = false,
+) {
+  return invoke<SearchHitDto[]>("search_document", { query, caseSensitive });
 }
 
 export async function verifyDocument() {
   return invoke<SignatureReport[]>("verify_document");
 }
 
-export async function choosePdfDestination(fileName: string) {
-  const defaultName = fileName.replace(/\.ofd$/i, "") + ".pdf";
+export async function exportVerificationReport(
+  path: string,
+  format: "pdf" | "json",
+) {
+  return invoke<ExportResult>("export_verification_report", { path, format });
+}
+
+export async function chooseExportDestination(
+  fileName: string,
+  ext: "pdf" | "png" | "json" = "pdf",
+  suffix = "",
+) {
+  const stem = fileName.replace(/\.ofd$/i, "");
+  const defaultName = `${stem}${suffix}.${ext}`;
+  const label =
+    ext === "png"
+      ? "PNG 图像"
+      : ext === "json"
+        ? "JSON 报告"
+        : "PDF 文档";
   return save({
     defaultPath: defaultName,
-    filters: [{ name: "PDF 文档", extensions: ["pdf"] }],
+    filters: [{ name: label, extensions: [ext] }],
   });
 }
 
-export async function exportDocumentPdf(path: string, dpi = 200) {
-  return invoke<ExportResult>("export_pdf", { path, dpi });
+export async function exportDocumentPdf(request: ExportPdfRequest) {
+  return invoke<ExportResult>("export_pdf", { request });
 }
 
-export async function exportBatchDocumentPdf(paths: string[], dpi = 200) {
-  return invoke<ExportResult[]>("export_batch_pdf", { paths, dpi });
+export async function cancelExportJob(jobId: string) {
+  return invoke<boolean>("cancel_export", { jobId });
+}
+
+export async function printDocument(
+  pageRange: string | null = null,
+  dpi = 300,
+) {
+  return invoke<void>("print_document", { pageRange, dpi });
+}
+
+export async function startBatchExport(request: BatchExportRequest) {
+  return invoke<BatchExportSummary>("start_batch_export", { request });
 }
 
 export async function revealExportedFile(path: string) {
   return revealItemInDir(path);
+}
+
+export async function openExportedFile(path: string) {
+  return openSystemPath(path);
 }
 
 export async function listenForExportProgress(
@@ -148,11 +345,11 @@ export async function listenForExportProgress(
   });
 }
 
-export async function listenForBatchExportProgress(
-  onProgress: (progress: BatchExportProgress) => void,
+export async function listenForBatchItemUpdated(
+  onUpdate: (update: BatchItemUpdate) => void,
 ) {
-  return listen<BatchExportProgress>("batch-export-progress", (event) => {
-    onProgress(event.payload);
+  return listen<BatchItemUpdate>("batch-item-updated", (event) => {
+    onUpdate(event.payload);
   });
 }
 
@@ -164,11 +361,23 @@ export async function listenForOpenDocumentRequest(
   });
 }
 
+export async function listenForMenuAction(onAction: (id: string) => void) {
+  return listen<string>("menu-action", (event) => {
+    onAction(event.payload);
+  });
+}
+
 export async function listenForFileDrop(
   onDrop: (paths: string[]) => void,
+  onDragChange?: (dragging: boolean) => void,
 ) {
   return getCurrentWebview().onDragDropEvent((event) => {
-    if (event.payload.type === "drop") {
+    if (event.payload.type === "enter" || event.payload.type === "over") {
+      onDragChange?.(true);
+    } else if (event.payload.type === "leave") {
+      onDragChange?.(false);
+    } else if (event.payload.type === "drop") {
+      onDragChange?.(false);
       onDrop(event.payload.paths);
     }
   });

@@ -23,12 +23,16 @@ fn text_shape_rasterizes_into_clip_mask() {
     let cid_map = prepared.cid_to_gid.as_ref().expect("CID-keyed font");
     let (&cid, _) = cid_map
         .iter()
-        .find(|(_, gid)| {
-            **gid != 0
-                && face
-                    .glyph_bounding_box(ttf_parser::GlyphId(**gid))
-                    .is_some_and(|bounds| bounds.width() > 0 && bounds.height() > 0)
+        .filter(|(_, gid)| **gid != 0)
+        .filter_map(|entry| {
+            let bounds = face.glyph_bounding_box(ttf_parser::GlyphId(*entry.1))?;
+            (bounds.width() > 0 && bounds.height() > 0).then(|| {
+                let area = i32::from(bounds.width()) * i32::from(bounds.height());
+                (entry, area)
+            })
         })
+        .max_by_key(|&((&c, _), area)| (area, c))
+        .map(|(entry, _)| entry)
         .expect("font has an outlined glyph");
 
     let clip_text = TextObject {

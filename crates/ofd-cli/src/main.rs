@@ -1,24 +1,139 @@
-//! `ofd-cli` — render and inspect OFD files.
-//!
-//! Usage:
-//!   `ofd-cli render <input.ofd> <output.png> [--dpi N] [--page I] [--region x,y,w,h] [--stem F] [--strict]`
-//!   `ofd-cli verify <input.ofd>`   — check signature file-digest integrity
+//! `ofd-cli` — inspect, extract text, render, convert, and verify OFD files.
 
-use std::io::Read;
+use std::fs::File;
+use std::io::{BufWriter, Read};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+
+use clap::{Parser, Subcommand};
+use ofd_core::fonts::FontResolutionKind;
+use ofd_core::sign::{CryptoStatus, SignatureFormat, TrustStatus};
+use ofd_pdf::{
+    export_pdf, export_verification_report_json, export_verification_report_pdf, parse_page_range,
+    PdfExportOptions, VerificationReportMeta,
+};
+use serde::Serialize;
 
 const MAX_FONT_FAMILY_QUERIES: usize = 4096;
 const MAX_FALLBACK_FONT_FACES: usize = 256;
 const MAX_FALLBACK_FONT_BYTES: u64 = 256 * 1024 * 1024;
 
+#[derive(Parser)]
+#[command(
+    name = "ofd-cli",
+    version,
+    about = "Inspect, render, search, convert, and verify OFD (GB/T 33190-2016) documents"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Inspect OFD metadata, page sizes, fonts, signatures, and parse warnings
+    Info {
+        /// Path to the input .ofd file
+        input: PathBuf,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Extract text in visual reading order (optionally with mm bounding boxes)
+    Text {
+        /// Path to the input .ofd file
+        input: PathBuf,
+        /// Optional 0-based page index (omit for all pages)
+        #[arg(long)]
+        page: Option<usize>,
+        /// Emit structured JSON including line bounding boxes
+        #[arg(long)]
+        json: bool,
+    },
+    /// Render a single page to a PNG image
+    Render {
+        /// Path to the input .ofd file
+        input: PathBuf,
+        /// Path to the output .png file
+        output: PathBuf,
+        /// Rasterization DPI (default 144)
+        #[arg(long, default_value_t = 144.0)]
+        dpi: f32,
+        /// 0-based page index (default 0)
+        #[arg(long, default_value_t = 0)]
+        page: usize,
+        /// Optional crop rectangle in device pixels: x,y,width,height
+        #[arg(long)]
+        region: Option<String>,
+        /// Optional non-standard text stem darkening factor (default 0.0)
+        #[arg(long, default_value_t = ofd_core::render::DEFAULT_STEM_DARKENING)]
+        stem: f32,
+        /// Fail on parse warnings or missing resources
+        #[arg(long)]
+        strict: bool,
+    },
+    /// Convert an OFD document to a searchable or image-only PDF
+    Convert {
+        /// Path to the input .ofd file
+        input: PathBuf,
+        /// Path to the output .pdf file
+        output: PathBuf,
+        /// Rasterization DPI (72..=600, default 300)
+        #[arg(long, default_value_t = 300.0)]
+        dpi: f32,
+        /// JPEG quality (60..=100, default 92)
+        #[arg(long, default_value_t = 92)]
+        quality: u8,
+        /// Optional 1-based page range, e.g. "1-3, 5"
+        #[arg(long)]
+        pages: Option<String>,
+        /// Disable the invisible searchable text layer (emit pure image PDF)
+        #[arg(long)]
+        image_only: bool,
+    },
+    /// Verify protected-file digests, Signature.xml binding, and SM2/SES/CMS signatures
+    Verify {
+        /// Path to the input .ofd file
+        input: PathBuf,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+        /// Optional path to write an audit-ready PDF verification report
+        #[arg(long)]
+        report: Option<PathBuf>,
+    },
+}
+
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().collect();
-    let result = match args.get(1).map(|s| s.as_str()) {
-        Some("verify") => verify(&args),
-        Some("render") => run(&args),
-        _ => Err("usage: ofd-cli <render|verify> <input.ofd> ...".into()),
+    let cli = Cli::parse();
+    let result = match cli.command {
+        Commands::Info { input, json } => cmd_info(&input, json),
+        Commands::Text { input, page, json } => cmd_text(&input, page, json),
+        Commands::Render {
+            input,
+            output,
+            dpi,
+            page,
+            region,
+            stem,
+            strict,
+        } => cmd_render(&input, &output, dpi, page, region.as_deref(), stem, strict),
+        Commands::Convert {
+            input,
+            output,
+            dpi,
+            quality,
+            pages,
+            image_only,
+        } => cmd_convert(&input, &output, dpi, quality, pages.as_deref(), image_only),
+        Commands::Verify {
+            input,
+            json,
+            report,
+        } => cmd_verify(&input, json, report.as_deref()),
     };
+
     match result {
         Ok(code) => code,
         Err(e) => {
@@ -28,9 +143,310 @@ fn main() -> ExitCode {
     }
 }
 
-/// `verify` — report each signature's file-digest integrity (GB/T 33190 §18.2).
-fn verify(args: &[String]) -> Result<ExitCode, Box<dyn std::error::Error>> {
-    let input = args.get(2).ok_or("usage: ofd-cli verify <input.ofd>")?;
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InfoJson {
+    file: String,
+    version: Option<String>,
+    doc_type: Option<String>,
+    page_count: usize,
+    title: Option<String>,
+    author: Option<String>,
+    creator: Option<String>,
+    creation_date: Option<String>,
+    signature_count: usize,
+    seal_count: usize,
+    annotation_count: usize,
+    warnings: Vec<String>,
+    fonts: Vec<FontInfoJson>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FontInfoJson {
+    id: u64,
+    declared_family: String,
+    resolution: String,
+}
+
+fn cmd_info(input: &Path, json: bool) -> Result<ExitCode, Box<dyn std::error::Error>> {
+    let bytes = read_ofd(input)?;
+    let pkg = ofd_core::open(bytes)?;
+    let doc = pkg
+        .documents
+        .first()
+        .ok_or("OFD package contains no documents")?;
+
+    let fallback = load_fallback_fonts(doc);
+    let mut resolver = ofd_core::fonts::FontResolver::with_bundled(&doc.resources.fonts, &fallback);
+    let font_infos: Vec<FontInfoJson> = resolver
+        .inspect_fonts(&doc.resources.fonts)
+        .into_iter()
+        .map(|fi| FontInfoJson {
+            id: fi.font_id,
+            declared_family: fi.declared_family,
+            resolution: match fi.kind {
+                FontResolutionKind::Embedded => "embedded".into(),
+                FontResolutionKind::ExactDeclared => "local-exact".into(),
+                FontResolutionKind::Substituted { resolved_family } => {
+                    format!("substituted:{resolved_family}")
+                }
+                FontResolutionKind::Missing => "missing".into(),
+            },
+        })
+        .collect();
+
+    if json {
+        let payload = InfoJson {
+            file: input.display().to_string(),
+            version: pkg.version,
+            doc_type: pkg.doc_type,
+            page_count: doc.pages.len(),
+            title: doc.metadata.title.clone(),
+            author: doc.metadata.author.clone(),
+            creator: doc.metadata.creator.clone(),
+            creation_date: doc.metadata.creation_date.clone(),
+            signature_count: doc.signatures.len(),
+            seal_count: doc.seals.len(),
+            annotation_count: doc.annotations.len(),
+            warnings: doc.warnings.clone(),
+            fonts: font_infos,
+        };
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+    } else {
+        println!("File:        {}", input.display());
+        println!(
+            "Format:      {} {}",
+            pkg.doc_type.as_deref().unwrap_or("OFD"),
+            pkg.version.as_deref().unwrap_or("")
+        );
+        println!("Pages:       {}", doc.pages.len());
+        if let Some(t) = &doc.metadata.title {
+            println!("Title:       {t}");
+        }
+        if let Some(a) = &doc.metadata.author {
+            println!("Author:      {a}");
+        }
+        if let Some(c) = &doc.metadata.creator {
+            println!("Creator:     {c}");
+        }
+        println!(
+            "Signatures:  {} (Seals: {}, Annotations: {})",
+            doc.signatures.len(),
+            doc.seals.len(),
+            doc.annotations.len()
+        );
+        println!("Fonts ({}):", font_infos.len());
+        for f in &font_infos {
+            println!("  [{}] {} -> {}", f.id, f.declared_family, f.resolution);
+        }
+        if !doc.warnings.is_empty() {
+            println!("Warnings ({}):", doc.warnings.len());
+            for w in &doc.warnings {
+                println!("  - {w}");
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PageTextJson {
+    page_index: usize,
+    width_mm: f32,
+    height_mm: f32,
+    full_text: String,
+    lines: Vec<LineJson>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LineJson {
+    text: String,
+    x_mm: f32,
+    y_mm: f32,
+    w_mm: f32,
+    h_mm: f32,
+    vertical: bool,
+}
+
+fn cmd_text(
+    input: &Path,
+    page: Option<usize>,
+    json: bool,
+) -> Result<ExitCode, Box<dyn std::error::Error>> {
+    let bytes = read_ofd(input)?;
+    let pkg = ofd_core::open(bytes)?;
+    let doc = pkg
+        .documents
+        .first()
+        .ok_or("OFD package contains no documents")?;
+
+    let pages = match page {
+        Some(idx) => vec![ofd_core::text::extract_page_text(doc, idx)?],
+        None => ofd_core::text::extract_document_text(doc)?,
+    };
+
+    if json {
+        let out: Vec<PageTextJson> = pages
+            .into_iter()
+            .map(|p| PageTextJson {
+                page_index: p.page_index,
+                width_mm: p.width_mm,
+                height_mm: p.height_mm,
+                full_text: p.full_text,
+                lines: p
+                    .lines
+                    .into_iter()
+                    .map(|l| LineJson {
+                        text: l.text,
+                        x_mm: l.bbox.x,
+                        y_mm: l.bbox.y,
+                        w_mm: l.bbox.w,
+                        h_mm: l.bbox.h,
+                        vertical: l.vertical,
+                    })
+                    .collect(),
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&out)?);
+    } else {
+        for (i, p) in pages.iter().enumerate() {
+            if pages.len() > 1 {
+                if i > 0 {
+                    println!();
+                }
+                println!("--- Page {} ---", p.page_index + 1);
+            }
+            println!("{}", p.full_text);
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_render(
+    input: &Path,
+    output: &Path,
+    dpi: f32,
+    page_index: usize,
+    region: Option<&str>,
+    stem: f32,
+    strict: bool,
+) -> Result<ExitCode, Box<dyn std::error::Error>> {
+    if !dpi.is_finite() || dpi <= 0.0 {
+        return Err("--dpi must be a positive finite number".into());
+    }
+    if !stem.is_finite() || stem < 0.0 {
+        return Err("--stem must be non-negative".into());
+    }
+    let parsed_region = region
+        .map(|value| {
+            parse_region(value).ok_or_else(|| {
+                "--region must be x,y,width,height with positive dimensions".to_string()
+            })
+        })
+        .transpose()?;
+
+    let bytes = read_ofd(input)?;
+    let pkg = ofd_core::open(bytes)?;
+    let doc = pkg
+        .documents
+        .first()
+        .ok_or("OFD package contains no documents")?;
+
+    if !doc.warnings.is_empty() {
+        for w in &doc.warnings {
+            eprintln!("warning: {w}");
+        }
+        if strict {
+            return Err(format!("{} parse warning(s) with --strict", doc.warnings.len()).into());
+        }
+    }
+
+    let opts = ofd_core::render::RenderOptions {
+        fallback_fonts: load_fallback_fonts(doc),
+        text_stem_darkening: stem,
+        strict,
+        ..Default::default()
+    };
+    let bmp = ofd_core::render::render_page_with(doc, page_index, dpi, &opts)?;
+
+    let (rgba, w, h) = match parsed_region {
+        Some((x, y, rw, rh)) if x < bmp.width && y < bmp.height => {
+            crop(&bmp.rgba, bmp.width, bmp.height, x, y, rw, rh)
+        }
+        Some(_) => return Err("--region starts outside the rendered page".into()),
+        None => (bmp.rgba, bmp.width, bmp.height),
+    };
+
+    image::save_buffer(output, &rgba, w, h, image::ColorType::Rgba8)?;
+    println!("wrote {} ({w}x{h} @ {dpi}dpi)", output.display());
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_convert(
+    input: &Path,
+    output: &Path,
+    dpi: f32,
+    quality: u8,
+    pages_spec: Option<&str>,
+    image_only: bool,
+) -> Result<ExitCode, Box<dyn std::error::Error>> {
+    let bytes = read_ofd(input)?;
+    let pkg = ofd_core::open(bytes)?;
+    let doc = pkg
+        .documents
+        .first()
+        .ok_or("OFD package contains no documents")?;
+
+    let page_indices = match pages_spec {
+        Some(spec) => Some(parse_page_range(spec, doc.pages.len())?),
+        None => None,
+    };
+    let fallback_fonts = load_fallback_fonts(doc);
+    let text_layer_font = pick_ofl_or_first_font(&fallback_fonts);
+    let opts = PdfExportOptions {
+        dpi,
+        jpeg_quality: quality,
+        searchable_text: !image_only,
+        page_indices,
+        fallback_fonts,
+        text_layer_font,
+        title: doc
+            .metadata
+            .title
+            .clone()
+            .or_else(|| input.file_stem().map(|s| s.to_string_lossy().into_owned())),
+        ..Default::default()
+    };
+
+    let file = File::create(output)?;
+    let mut writer = BufWriter::new(file);
+    let summary = export_pdf(doc, &opts, &mut writer, None, |p| {
+        eprint!("\rrendering page {}/{}...", p.current, p.total);
+    })?;
+    eprintln!();
+    println!(
+        "wrote {} ({} pages, {} dpi, {}, {} bytes)",
+        output.display(),
+        summary.page_count,
+        summary.dpi,
+        if summary.searchable {
+            "searchable PDF"
+        } else {
+            "image-only PDF"
+        },
+        summary.bytes_written
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_verify(
+    input: &Path,
+    json: bool,
+    report_pdf: Option<&Path>,
+) -> Result<ExitCode, Box<dyn std::error::Error>> {
     let bytes = read_ofd(input)?;
     let pkg = ofd_core::open(bytes.clone())?;
     if pkg.documents.is_empty() {
@@ -51,49 +467,107 @@ fn verify(args: &[String]) -> Result<ExitCode, Box<dyn std::error::Error>> {
         .iter()
         .flat_map(|document| document.signatures.iter().cloned())
         .collect();
-    let reports = ofd_core::sign::verify(bytes, &signatures)?;
+    let reports = ofd_core::sign::verify(bytes.clone(), &signatures)?;
 
-    let mut all_ok = true;
-    let mut any = false;
-    for r in &reports {
-        any = true;
-        let kind = match r.sig_type {
-            ofd_core::model::SignatureType::Seal => "Seal",
-            ofd_core::model::SignatureType::Sign => "Sign",
-        };
-        let ok = r.integrity_ok();
-        all_ok &= ok;
-        println!(
-            "Signature {} [{kind}] integrity: {}",
-            r.id,
-            if ok { "OK" } else { "FAILED" }
-        );
-        if let Some(p) = &r.provider {
-            println!("  provider: {p}");
-        }
-        if let Some(m) = &r.signature_method {
-            println!("  method:   {m}");
-        }
-        if let Some(t) = &r.signature_date_time {
-            println!("  signed:   {t}");
-        }
-        println!("  protected files ({}):", r.references.len());
-        for rf in &r.references {
-            println!("    [{:?}] {} ({})", rf.status, rf.file_ref, rf.method);
-        }
+    let file_name = input
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "document.ofd".into());
+    let page_count: usize = pkg.documents.iter().map(|d| d.pages.len()).sum();
+    let meta = VerificationReportMeta::from_bytes(
+        file_name,
+        &bytes,
+        page_count,
+        "local",
+        env!("CARGO_PKG_VERSION"),
+    );
+
+    if let Some(report_path) = report_pdf {
+        let fallback_fonts = load_fallback_fonts(&pkg.documents[0]);
+        let font = pick_ofl_or_first_font(&fallback_fonts)
+            .ok_or("no CJK font available to render PDF report; run scripts/fetch-fonts.sh")?;
+        let file = File::create(report_path)?;
+        let mut writer = BufWriter::new(file);
+        export_verification_report_pdf(&meta, &reports, &font, &mut writer)?;
+        eprintln!("wrote verification report: {}", report_path.display());
     }
-    if !any {
+
+    if json {
+        let mut stdout = std::io::stdout().lock();
+        export_verification_report_json(&meta, &reports, &mut stdout)?;
+        println!();
+    } else if reports.is_empty() {
         if verification_incomplete {
             println!("no signatures could be verified because signature metadata is incomplete");
             return Ok(ExitCode::FAILURE);
         }
         println!("no signatures in document");
         return Ok(ExitCode::SUCCESS);
+    } else {
+        for r in &reports {
+            let kind = match r.sig_type {
+                ofd_core::model::SignatureType::Seal => "Seal",
+                ofd_core::model::SignatureType::Sign => "Sign",
+            };
+            let fmt = match r.format {
+                SignatureFormat::SesV4 => "GB/T 38540 SES v4",
+                SignatureFormat::SesV1 => "GM/T 0031 SES v1",
+                SignatureFormat::CmsSignedData => "GM/T 0010 CMS",
+                SignatureFormat::Unknown => "Unknown",
+            };
+            println!(
+                "Signature {} [{kind} / {fmt}] integrity={} crypto={:?}",
+                r.id,
+                if r.integrity_ok() { "OK" } else { "FAILED" },
+                r.crypto_status
+            );
+            if let Some(p) = &r.provider {
+                println!("  provider:      {p}");
+            }
+            if let Some(m) = &r.signature_method {
+                println!("  method:        {m}");
+            }
+            if let Some(t) = &r.signature_date_time {
+                println!("  signed:        {t}");
+            }
+            if let Some(dh) = r.data_hash_ok {
+                println!("  sig.xml hash:  {}", if dh { "OK" } else { "MISMATCH" });
+            }
+            if let Some(sc) = &r.seal_crypto_status {
+                println!("  seal maker:    {sc:?}");
+            }
+            if let Some(cert) = &r.signer_cert {
+                println!(
+                    "  signer cert:   CN={} | Org={} | Issuer={}",
+                    cert.subject_cn.as_deref().unwrap_or("-"),
+                    cert.subject_org.as_deref().unwrap_or("-"),
+                    cert.issuer_cn.as_deref().unwrap_or("-")
+                );
+                println!("  cert validity: {} .. {}", cert.not_before, cert.not_after);
+            }
+            println!(
+                "  trust chain:   {}",
+                match &r.trust_status {
+                    TrustStatus::TrustedByAnchor => "trusted by supplied CA anchor",
+                    TrustStatus::UntrustedNoAnchor =>
+                        "NOT verified against a CA root (math check only)",
+                    TrustStatus::CertInvalid(e) => e.as_str(),
+                    TrustStatus::NoCertificate => "no certificate",
+                }
+            );
+            println!("  protected files ({}):", r.references.len());
+            for rf in &r.references {
+                println!("    [{:?}] {} ({})", rf.status, rf.file_ref, rf.method);
+            }
+        }
+        println!(
+            "\nNote: mathematical SM2/digest checks do not prove CA trust without a configured root CA."
+        );
     }
-    println!(
-        "\nNote: this checks file-digest integrity only; cryptographic \
-         authenticity (SM2 signature + certificate) is not verified."
-    );
+
+    let all_ok = reports
+        .iter()
+        .all(|r| r.integrity_ok() && matches!(r.crypto_status, CryptoStatus::Verified));
     Ok(if all_ok && !verification_incomplete {
         ExitCode::SUCCESS
     } else {
@@ -103,87 +577,6 @@ fn verify(args: &[String]) -> Result<ExitCode, Box<dyn std::error::Error>> {
 
 fn warning_blocks_verification(warning: &str) -> bool {
     warning.starts_with("Signatures ") || warning.starts_with("Signature ")
-}
-
-fn run(args: &[String]) -> Result<ExitCode, Box<dyn std::error::Error>> {
-    if args.len() < 4 || args[1] != "render" {
-        return Err("usage: ofd-cli render <input.ofd> <output.png> [--dpi N] [--page I]".into());
-    }
-    let input = &args[2];
-    let output = &args[3];
-    let dpi = flag_value(args, "--dpi")?.unwrap_or(144.0);
-    if dpi <= 0.0 {
-        return Err("--dpi must be greater than zero".into());
-    }
-    let page_index = flag_usize(args, "--page")?.unwrap_or(0);
-    let stem = flag_value(args, "--stem")?.unwrap_or(ofd_core::render::DEFAULT_STEM_DARKENING);
-    if stem < 0.0 {
-        return Err("--stem must be non-negative".into());
-    }
-    let region = flag_str(args, "--region")?
-        .map(|value| {
-            parse_region(value).ok_or_else(|| {
-                "--region must be x,y,width,height with positive dimensions".to_string()
-            })
-        })
-        .transpose()?;
-
-    let bytes = read_ofd(input)?;
-    let pkg = ofd_core::open(bytes)?;
-    let doc = pkg
-        .documents
-        .first()
-        .ok_or("OFD package contains no documents")?;
-    let strict = args.iter().any(|a| a == "--strict");
-
-    // Surface non-fatal parse problems (missing/malformed referenced resources).
-    // `--strict` turns them into a hard failure so corrupted OFDs don't render
-    // as silently-incomplete "successes".
-    if !doc.warnings.is_empty() {
-        for w in &doc.warnings {
-            eprintln!("warning: {w}");
-        }
-        if strict {
-            return Err(format!("{} parse warning(s) with --strict", doc.warnings.len()).into());
-        }
-    }
-
-    let opts = ofd_core::render::RenderOptions {
-        fallback_fonts: load_fallback_fonts(doc),
-        text_stem_darkening: stem,
-        strict,
-        ..Default::default()
-    };
-    let bmp = ofd_core::render::render_page_with(doc, page_index, dpi, &opts)?;
-
-    // Optional crop, for inspecting a sub-region: --region x,y,w,h (pixels).
-    let (rgba, w, h) = match region {
-        Some((x, y, rw, rh)) if x < bmp.width && y < bmp.height => {
-            crop(&bmp.rgba, bmp.width, bmp.height, x, y, rw, rh)
-        }
-        Some(_) => return Err("--region starts outside the rendered page".into()),
-        None => (bmp.rgba, bmp.width, bmp.height),
-    };
-
-    image::save_buffer(output, &rgba, w, h, image::ColorType::Rgba8)?;
-    println!("wrote {output} ({w}x{h} @ {dpi}dpi)");
-    Ok(ExitCode::SUCCESS)
-}
-
-fn flag_str<'a>(args: &'a [String], flag: &str) -> Result<Option<&'a str>, String> {
-    let mut positions = args
-        .iter()
-        .enumerate()
-        .filter_map(|(index, arg)| (arg == flag).then_some(index));
-    let Some(index) = positions.next() else {
-        return Ok(None);
-    };
-    if positions.next().is_some() {
-        return Err(format!("{flag} may only be specified once"));
-    }
-    args.get(index + 1)
-        .map(|value| Some(value.as_str()))
-        .ok_or_else(|| format!("{flag} requires a value"))
 }
 
 fn parse_region(s: &str) -> Option<(u32, u32, u32, u32)> {
@@ -209,8 +602,8 @@ fn crop(rgba: &[u8], w: u32, h: u32, x: u32, y: u32, cw: u32, ch: u32) -> (Vec<u
     (out, cw, ch)
 }
 
-fn read_ofd(path: &str) -> std::io::Result<Vec<u8>> {
-    let file = std::fs::File::open(path)?;
+fn read_ofd(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    let file = File::open(path)?;
     let declared = file.metadata()?.len();
     read_limited(
         file,
@@ -240,25 +633,11 @@ fn read_limited<R: Read>(reader: R, declared: u64, limit: u64) -> std::io::Resul
     Ok(bytes)
 }
 
-/// Load deterministic bundled fonts plus the small subset of system fonts the
-/// current document can use. File-system discovery belongs to this native host,
-/// while `ofd-core` receives only font bytes.
+/// Load local OS exact declared fonts first, followed by SIL OFL 1.1 bundled
+/// fallback fonts and common system CJK fonts.
 fn load_fallback_fonts(doc: &ofd_core::Document) -> Vec<Arc<Vec<u8>>> {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../ofd-core/assets/fonts");
     let mut fonts = Vec::new();
     let mut font_bytes = 0u64;
-    for data in [
-        "simsun.ttf",
-        "simhei.ttf",
-        "simkai.ttf",
-        "SIMFANG.TTF",
-        "xbst.ttf",
-    ]
-    .iter()
-    .filter_map(|name| std::fs::read(dir.join(name)).ok())
-    {
-        push_fallback_font(&mut fonts, &mut font_bytes, data);
-    }
 
     let mut database = fontdb::Database::new();
     database.load_system_fonts();
@@ -270,6 +649,8 @@ fn load_fallback_fonts(doc: &ofd_core::Document) -> Vec<Arc<Vec<u8>>> {
         "Heiti SC",
         "STHeiti",
         "Microsoft YaHei",
+        "Noto Serif SC",
+        "Noto Sans SC",
         "Noto Sans CJK SC",
         "Noto Serif CJK SC",
         "Source Han Sans SC",
@@ -282,37 +663,67 @@ fn load_fallback_fonts(doc: &ofd_core::Document) -> Vec<Arc<Vec<u8>>> {
         "Fangsong SC",
     ];
 
+    // 1. Load local OS fonts matching the OFD document's exact declared FamilyName
+    //    and FontName FIRST (e.g. SimSun/SimHei on Windows or locally installed fonts).
     let mut queried = std::collections::HashSet::new();
     let mut seen_faces = std::collections::HashSet::new();
-    for family in common_families
-        .into_iter()
-        .chain(doc.resources.fonts.iter().map(|font| font.family()))
-    {
+    let declared_names = doc.resources.fonts.iter().flat_map(|font| {
+        font.family_name
+            .as_deref()
+            .into_iter()
+            .chain(std::iter::once(font.font_name.as_str()))
+    });
+
+    for family in declared_names.chain(common_families) {
         let key = family.trim().to_lowercase();
-        if !queried.insert(key) {
+        if key.is_empty() || !queried.insert(key) {
             continue;
         }
         if queried.len() > MAX_FONT_FAMILY_QUERIES {
             break;
         }
-        let Some(id) = database.query(&fontdb::Query {
-            families: &[fontdb::Family::Name(family)],
-            ..Default::default()
-        }) else {
-            continue;
-        };
-        if seen_faces.insert(id) {
-            let data = database
-                .with_face_data(id, |data, _| {
-                    fallback_font_fits(fonts.len(), font_bytes, data.len()).then(|| data.to_vec())
-                })
-                .flatten();
-            if let Some(data) = data {
-                push_fallback_font(&mut fonts, &mut font_bytes, data);
+        for weight in [fontdb::Weight::NORMAL, fontdb::Weight::BOLD] {
+            let Some(id) = database.query(&fontdb::Query {
+                families: &[fontdb::Family::Name(family)],
+                weight,
+                ..Default::default()
+            }) else {
+                continue;
+            };
+            if seen_faces.insert(id) {
+                let data = database
+                    .with_face_data(id, |data, _| {
+                        fallback_font_fits(fonts.len(), font_bytes, data.len())
+                            .then(|| data.to_vec())
+                    })
+                    .flatten();
+                if let Some(data) = data {
+                    push_fallback_font(&mut fonts, &mut font_bytes, data);
+                }
             }
         }
     }
+
+    // 2. Append deterministic SIL OFL 1.1 bundled fallback fonts.
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../ofd-core/assets/fonts");
+    for data in ofd_core::fonts::BUNDLED_OFL_FONTS
+        .iter()
+        .filter_map(|name| std::fs::read(dir.join(name)).ok())
+    {
+        push_fallback_font(&mut fonts, &mut font_bytes, data);
+    }
+
     fonts
+}
+
+fn pick_ofl_or_first_font(fonts: &[Arc<Vec<u8>>]) -> Option<Arc<Vec<u8>>> {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../ofd-core/assets/fonts");
+    for name in ofd_core::fonts::BUNDLED_OFL_FONTS {
+        if let Ok(data) = std::fs::read(dir.join(name)) {
+            return Some(Arc::new(data));
+        }
+    }
+    fonts.first().cloned()
 }
 
 fn fallback_font_fits(font_count: usize, total: u64, data_len: usize) -> bool {
@@ -334,28 +745,6 @@ fn push_fallback_font(fonts: &mut Vec<Arc<Vec<u8>>>, total: &mut u64, data: Vec<
     };
     *total += bytes;
     fonts.push(Arc::new(data));
-}
-
-fn flag_value(args: &[String], flag: &str) -> Result<Option<f32>, String> {
-    let Some(value) = flag_str(args, flag)? else {
-        return Ok(None);
-    };
-    value
-        .parse::<f32>()
-        .ok()
-        .filter(|value| value.is_finite())
-        .map(Some)
-        .ok_or_else(|| format!("{flag} requires a finite number"))
-}
-
-fn flag_usize(args: &[String], flag: &str) -> Result<Option<usize>, String> {
-    let Some(value) = flag_str(args, flag)? else {
-        return Ok(None);
-    };
-    value
-        .parse::<usize>()
-        .map(Some)
-        .map_err(|_| format!("{flag} requires a non-negative integer"))
 }
 
 #[cfg(test)]
@@ -381,26 +770,11 @@ mod tests {
     }
 
     #[test]
-    fn region_and_float_flags_reject_invalid_or_non_finite_fields() {
+    fn region_validation_rejects_invalid_fields() {
         assert_eq!(parse_region("1,2,3,4"), Some((1, 2, 3, 4)));
         assert_eq!(parse_region("1,bad,2,3,4"), None);
         assert_eq!(parse_region("1,2,3"), None);
         assert_eq!(parse_region("1,2,0,4"), None);
-
-        let args = vec!["ofd-cli".into(), "--dpi".into(), "NaN".into()];
-        assert!(flag_value(&args, "--dpi").is_err());
-
-        let args = vec!["ofd-cli".into(), "--page".into(), "1.9".into()];
-        assert!(flag_usize(&args, "--page").is_err());
-
-        let args = vec![
-            "ofd-cli".into(),
-            "--dpi".into(),
-            "96".into(),
-            "--dpi".into(),
-            "144".into(),
-        ];
-        assert!(flag_value(&args, "--dpi").is_err());
     }
 
     #[test]
