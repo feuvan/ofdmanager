@@ -1905,6 +1905,7 @@ fn build_app_menu(app: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<tau
         .item(&MenuItemBuilder::with_id("view-toggle-inspector", "切换检查器").build(app)?)
         .build()?;
 
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
     let mut builder = MenuBuilder::new(app);
     #[cfg(target_os = "macos")]
     {

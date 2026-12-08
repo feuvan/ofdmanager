@@ -1708,16 +1708,16 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/chacha20@0.10.1",
+      "bom-ref": "pkg:cargo/chacha20@0.10.2",
       "type": "library",
       "name": "chacha20",
-      "version": "0.10.1",
+      "version": "0.10.2",
       "scope": "required",
-      "purl": "pkg:cargo/chacha20@0.10.1",
+      "purl": "pkg:cargo/chacha20@0.10.2",
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "d524456ba66e72eb8b115ff89e01e497f8e6d11d78b70b1aa13c0fbd97540a81"
+          "content": "65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06"
         }
       ],
       "licenses": [
@@ -7912,16 +7912,16 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/pin-project-lite@0.2.17",
+      "bom-ref": "pkg:cargo/pin-project-lite@0.2.19",
       "type": "library",
       "name": "pin-project-lite",
-      "version": "0.2.17",
+      "version": "0.2.19",
       "scope": "required",
-      "purl": "pkg:cargo/pin-project-lite@0.2.17",
+      "purl": "pkg:cargo/pin-project-lite@0.2.19",
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+          "content": "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
         }
       ],
       "licenses": [
@@ -24267,7 +24267,7 @@
         "pkg:cargo/concurrent-queue@2.5.0",
         "pkg:cargo/event-listener-strategy@0.5.4",
         "pkg:cargo/futures-core@0.3.33",
-        "pkg:cargo/pin-project-lite@0.2.17"
+        "pkg:cargo/pin-project-lite@0.2.19"
       ]
     },
     {
@@ -24499,7 +24499,7 @@
       "dependsOn": []
     },
     {
-      "ref": "pkg:cargo/chacha20@0.10.1",
+      "ref": "pkg:cargo/chacha20@0.10.2",
       "dependsOn": [
         "pkg:cargo/cfg-if@1.0.4",
         "pkg:cargo/cpufeatures@0.3.0",
@@ -24956,14 +24956,14 @@
       "ref": "pkg:cargo/event-listener-strategy@0.5.4",
       "dependsOn": [
         "pkg:cargo/event-listener@5.4.2",
-        "pkg:cargo/pin-project-lite@0.2.17"
+        "pkg:cargo/pin-project-lite@0.2.19"
       ]
     },
     {
       "ref": "pkg:cargo/event-listener@5.4.2",
       "dependsOn": [
         "pkg:cargo/parking@2.2.1",
-        "pkg:cargo/pin-project-lite@0.2.17"
+        "pkg:cargo/pin-project-lite@0.2.19"
       ]
     },
     {
@@ -25116,7 +25116,7 @@
         "pkg:cargo/futures-sink@0.3.33",
         "pkg:cargo/futures-task@0.3.33",
         "pkg:cargo/memchr@2.8.2",
-        "pkg:cargo/pin-project-lite@0.2.17",
+        "pkg:cargo/pin-project-lite@0.2.19",
         "pkg:cargo/slab@0.4.12"
       ]
     },
@@ -25253,7 +25253,7 @@
         "pkg:cargo/gio-sys@0.22.11",
         "pkg:cargo/glib@0.22.11",
         "pkg:cargo/libc@0.2.186",
-        "pkg:cargo/pin-project-lite@0.2.17",
+        "pkg:cargo/pin-project-lite@0.2.19",
         "pkg:cargo/smallvec@1.15.2"
       ]
     },
@@ -25402,7 +25402,7 @@
         "pkg:cargo/futures-core@0.3.33",
         "pkg:cargo/http-body@1.1.0",
         "pkg:cargo/http@1.5.0",
-        "pkg:cargo/pin-project-lite@0.2.17"
+        "pkg:cargo/pin-project-lite@0.2.19"
       ]
     },
     {
@@ -25444,7 +25444,7 @@
         "pkg:cargo/ipnet@2.12.1",
         "pkg:cargo/libc@0.2.186",
         "pkg:cargo/percent-encoding@2.3.2",
-        "pkg:cargo/pin-project-lite@0.2.17",
+        "pkg:cargo/pin-project-lite@0.2.19",
         "pkg:cargo/socket2@0.6.5",
         "pkg:cargo/tokio@1.54.1",
         "pkg:cargo/tower-service@0.3.3",
@@ -25462,7 +25462,7 @@
         "pkg:cargo/http@1.5.0",
         "pkg:cargo/httparse@1.10.1",
         "pkg:cargo/itoa@1.0.18",
-        "pkg:cargo/pin-project-lite@0.2.17",
+        "pkg:cargo/pin-project-lite@0.2.19",
         "pkg:cargo/smallvec@1.15.2",
         "pkg:cargo/tokio@1.54.1",
         "pkg:cargo/want@0.3.1"
@@ -26191,7 +26191,7 @@
       ]
     },
     {
-      "ref": "pkg:cargo/pin-project-lite@0.2.17",
+      "ref": "pkg:cargo/pin-project-lite@0.2.19",
       "dependsOn": []
     },
     {
@@ -26339,7 +26339,7 @@
     {
       "ref": "pkg:cargo/rand@0.10.2",
       "dependsOn": [
-        "pkg:cargo/chacha20@0.10.1",
+        "pkg:cargo/chacha20@0.10.2",
         "pkg:cargo/getrandom@0.4.3",
         "pkg:cargo/rand_core@0.10.1"
       ]
@@ -26413,7 +26413,7 @@
         "pkg:cargo/js-sys@0.3.103",
         "pkg:cargo/log@0.4.32",
         "pkg:cargo/percent-encoding@2.3.2",
-        "pkg:cargo/pin-project-lite@0.2.17",
+        "pkg:cargo/pin-project-lite@0.2.19",
         "pkg:cargo/serde@1.0.229",
         "pkg:cargo/serde_json@1.0.157",
         "pkg:cargo/sync_wrapper@1.0.2",
@@ -27301,7 +27301,7 @@
         "pkg:cargo/bytes@1.12.1",
         "pkg:cargo/futures-core@0.3.33",
         "pkg:cargo/futures-sink@0.3.33",
-        "pkg:cargo/pin-project-lite@0.2.17",
+        "pkg:cargo/pin-project-lite@0.2.19",
         "pkg:cargo/tokio@1.54.1"
       ]
     },
@@ -27311,7 +27311,7 @@
         "pkg:cargo/bytes@1.12.1",
         "pkg:cargo/libc@0.2.186",
         "pkg:cargo/mio@1.2.2",
-        "pkg:cargo/pin-project-lite@0.2.17",
+        "pkg:cargo/pin-project-lite@0.2.19",
         "pkg:cargo/socket2@0.6.5",
         "pkg:cargo/windows-sys@0.61.2"
       ]
@@ -27361,7 +27361,7 @@
         "pkg:cargo/futures-util@0.3.33",
         "pkg:cargo/http-body@1.1.0",
         "pkg:cargo/http@1.5.0",
-        "pkg:cargo/pin-project-lite@0.2.17",
+        "pkg:cargo/pin-project-lite@0.2.19",
         "pkg:cargo/tower-layer@0.3.3",
         "pkg:cargo/tower-service@0.3.3",
         "pkg:cargo/tower@0.5.3",
@@ -27381,7 +27381,7 @@
       "dependsOn": [
         "pkg:cargo/futures-core@0.3.33",
         "pkg:cargo/futures-util@0.3.33",
-        "pkg:cargo/pin-project-lite@0.2.17",
+        "pkg:cargo/pin-project-lite@0.2.19",
         "pkg:cargo/sync_wrapper@1.0.2",
         "pkg:cargo/tokio@1.54.1",
         "pkg:cargo/tower-layer@0.3.3",
@@ -27397,7 +27397,7 @@
     {
       "ref": "pkg:cargo/tracing@0.1.44",
       "dependsOn": [
-        "pkg:cargo/pin-project-lite@0.2.17",
+        "pkg:cargo/pin-project-lite@0.2.19",
         "pkg:cargo/tracing-core@0.1.36"
       ]
     },
