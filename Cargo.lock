@@ -2915,7 +2915,7 @@ dependencies = [
 
 [[package]]
 name = "ofd-cli"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "clap",
  "fontdb",
@@ -2929,7 +2929,7 @@ dependencies = [
 
 [[package]]
 name = "ofd-core"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "base64 0.22.1",
  "der 0.7.10",
@@ -2954,7 +2954,7 @@ dependencies = [
 
 [[package]]
 name = "ofd-desktop"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "cc",
  "fontdb",
@@ -2974,7 +2974,7 @@ dependencies = [
 
 [[package]]
 name = "ofd-pdf"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "flate2",
  "image",
@@ -2991,7 +2991,7 @@ dependencies = [
 
 [[package]]
 name = "ofd-quicklook"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "fontdb",
  "image",
@@ -3001,7 +3001,7 @@ dependencies = [
 
 [[package]]
 name = "ofd-trust"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "ofd-core",
  "reqwest",
@@ -3013,7 +3013,7 @@ dependencies = [
 
 [[package]]
 name = "ofd-wasm"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "ofd-core",
  "ofd-pdf",

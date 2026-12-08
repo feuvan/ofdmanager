@@ -12,7 +12,7 @@ verification, and PDF conversion** once in portable Rust, powering a full-featur
 CLI, a cross-platform Tauri v2 desktop app (macOS / Windows / Linux), a **pure
 client-side WebAssembly web viewer**, and native macOS Quick Look extensions.
 
-> Status: **v0.5.0 — production-ready for daily use.** Validated against real-world
+> Status: **v0.5.1 — production-ready for daily use.** Validated against real-world
 > VAT e-invoices, airline itineraries, certificates, multi-version official
 > documents, 30 golden-image regression renders, and real SM2/RSA signatures.
 
