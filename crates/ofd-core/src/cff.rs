@@ -14,9 +14,12 @@
 
 use std::collections::HashMap;
 
-/// A font prepared for `ttf-parser`, with an optional CID → GID map.
+use skrifa::raw::types::Tag;
+use skrifa::FontRef;
+
+/// A font prepared for OpenType parsing (`skrifa`), with an optional CID → GID map.
 pub struct PreparedFont {
-    /// `sfnt`-wrapped font bytes that `ttf-parser` can read.
+    /// `sfnt`-wrapped font bytes that `skrifa` can read.
     pub data: Vec<u8>,
     /// For CID-keyed CFFs: maps a CID (as used by `CGTransform`) to a GID.
     pub cid_to_gid: Option<HashMap<u16, u16>>,
@@ -28,17 +31,16 @@ pub fn is_bare_cff(data: &[u8]) -> bool {
     data.len() > 4 && data[0] == 1 && (1..=4).contains(&data[2]) && (1..=4).contains(&data[3])
 }
 
-/// Return a font usable by `ttf-parser`: the input as-is when it already parses,
+/// Return a font usable by `skrifa`: the input as-is when it already parses,
 /// a synthesised `OTTO` wrapper when it is a bare CFF, else `None`.
 pub fn usable_font(data: &[u8]) -> Option<PreparedFont> {
-    if let Ok(face) = ttf_parser::Face::parse(data, 0) {
+    if let Ok(face) = FontRef::from_index(data, 0) {
         // A producer may embed an already sfnt-wrapped CID-keyed CFF. Its
         // CGTransform values are still CIDs, so inspect the inner CFF table just
         // as we do for a bare CFF instead of returning early without the map.
         let cid_to_gid = face
-            .raw_face()
-            .table(ttf_parser::Tag::from_bytes(b"CFF "))
-            .and_then(cid_to_gid);
+            .table_data(Tag::new(b"CFF "))
+            .and_then(|table| cid_to_gid(table.as_bytes()));
         return Some(PreparedFont {
             data: data.to_vec(),
             cid_to_gid,
@@ -46,7 +48,7 @@ pub fn usable_font(data: &[u8]) -> Option<PreparedFont> {
     }
     if is_bare_cff(data) {
         if let Some(wrapped) = wrap_bare_cff(data) {
-            if ttf_parser::Face::parse(&wrapped, 0).is_ok() {
+            if FontRef::from_index(&wrapped, 0).is_ok() {
                 return Some(PreparedFont {
                     data: wrapped,
                     cid_to_gid: cid_to_gid(data),

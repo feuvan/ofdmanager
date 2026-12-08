@@ -1,0 +1,49 @@
+# Supply-chain security & license policy for `cargo-deny` (v2 format).
+# Enforced in CI on every push and pull request.
+
+[graph]
+all-features = false
+no-default-features = false
+
+[advisories]
+version = 2
+db-path = "~/.cargo/advisory-db"
+db-urls = ["https://github.com/rustsec/advisory-db"]
+# Reject any yanked crate version in Cargo.lock.
+yanked = "deny"
+# Warn on any unmaintained crates in the workspace; zero advisory ignores.
+unmaintained = "workspace"
+ignore = []
+
+[licenses]
+version = 2
+# Only permissive / weak-copyleft OSI-approved licenses and Unicode/OFL data licenses.
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "MPL-2.0",
+    "OFL-1.1",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+confidence-threshold = 0.8
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

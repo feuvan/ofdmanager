@@ -481,18 +481,18 @@ fn write_outlines(
 
 fn pick_text_layer_font<'a>(doc: &'a Document, options: &'a PdfExportOptions) -> Option<&'a [u8]> {
     if let Some(ref f) = options.text_layer_font {
-        if ttf_parser::Face::parse(f, 0).is_ok() {
+        if skrifa::FontRef::from_index(f, 0).is_ok() {
             return Some(f.as_slice());
         }
     }
     for f in &options.fallback_fonts {
-        if ttf_parser::Face::parse(f, 0).is_ok() {
+        if skrifa::FontRef::from_index(f, 0).is_ok() {
             return Some(f.as_slice());
         }
     }
     for f in &doc.resources.fonts {
         if let Some(ref bytes) = f.data {
-            if ttf_parser::Face::parse(bytes, 0).is_ok() {
+            if skrifa::FontRef::from_index(bytes, 0).is_ok() {
                 return Some(bytes.as_slice());
             }
         }

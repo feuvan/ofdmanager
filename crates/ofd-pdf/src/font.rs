@@ -8,8 +8,11 @@ use flate2::write::ZlibEncoder;
 use flate2::Compression;
 use pdf_writer::types::{CidFontType, FontFlags, SystemInfo, UnicodeCmap};
 use pdf_writer::{Finish, Name, Pdf, Rect, Ref, Str};
+use skrifa::instance::{LocationRef, Size};
+use skrifa::raw::{types::Tag, TableProvider};
+use skrifa::string::StringId;
+use skrifa::{FontRef, GlyphId, MetadataProvider};
 use subsetter::GlyphRemapper;
-use ttf_parser::{Face, RawFace, Tag};
 
 use crate::{PdfError, Result};
 
@@ -32,22 +35,28 @@ pub(crate) struct PreparedFont {
 impl PreparedFont {
     /// Build a minimal subset containing only the characters in `chars` (plus `.notdef`).
     pub fn build(font_bytes: &[u8], chars: impl IntoIterator<Item = char>) -> Result<Self> {
-        let face = Face::parse(font_bytes, 0)
+        let face = FontRef::from_index(font_bytes, 0)
             .map_err(|e| PdfError::Font(format!("cannot parse font face: {e}")))?;
-        let upem = face.units_per_em().max(1);
+        let head = face
+            .head()
+            .map_err(|e| PdfError::Font(format!("font missing head table: {e}")))?;
+        let upem = head.units_per_em().max(1);
         let scale = 1000.0 / f32::from(upem);
 
         let mut remapper = GlyphRemapper::new();
         remapper.remap(0); // always retain .notdef at GID 0
 
+        let charmap = face.charmap();
         let mut char_to_orig_gid: BTreeMap<char, u16> = BTreeMap::new();
         for ch in chars {
             if ch == '\n' || ch == '\r' || ch == '\t' {
                 continue;
             }
-            if let Some(gid) = face.glyph_index(ch) {
-                remapper.remap(gid.0);
-                char_to_orig_gid.insert(ch, gid.0);
+            if let Some(gid) = charmap.map(ch) {
+                if let Ok(gid_u16) = u16::try_from(gid.to_u32()) {
+                    remapper.remap(gid_u16);
+                    char_to_orig_gid.insert(ch, gid_u16);
+                }
             }
         }
 
@@ -56,10 +65,11 @@ impl PreparedFont {
 
         let is_cff = subset_bytes.starts_with(b"OTTO");
         let font_stream = if is_cff {
-            let raw = RawFace::parse(&subset_bytes, 0)
+            let raw = FontRef::from_index(&subset_bytes, 0)
                 .map_err(|e| PdfError::Font(format!("cannot parse subset OTF: {e}")))?;
-            raw.table(Tag::from_bytes(b"CFF "))
+            raw.table_data(Tag::new(b"CFF "))
                 .ok_or_else(|| PdfError::Font("subset OTF missing CFF table".into()))?
+                .as_bytes()
                 .to_vec()
         } else {
             subset_bytes
@@ -69,23 +79,26 @@ impl PreparedFont {
         let mut cid_info: BTreeMap<u16, (Option<char>, f32)> = BTreeMap::new();
         cid_info.insert(0, (None, 500.0));
 
+        let glyph_metrics = face.glyph_metrics(Size::unscaled(), LocationRef::default());
         for (ch, orig_gid) in char_to_orig_gid {
             if let Some(new_gid) = remapper.get(orig_gid) {
                 char_to_cid.insert(ch, new_gid);
-                let adv_units = face
-                    .glyph_hor_advance(ttf_parser::GlyphId(orig_gid))
-                    .map(|a| f32::from(a) * scale)
+                let adv_units = glyph_metrics
+                    .advance_width(GlyphId::new(u32::from(orig_gid)))
+                    .map(|a| a * scale)
                     .unwrap_or(if ch.is_ascii() { 500.0 } else { 1000.0 });
                 cid_info.entry(new_gid).or_insert((Some(ch), adv_units));
             }
         }
 
-        let gb = face.global_bounding_box();
+        let (ascent, descent) = face
+            .hhea()
+            .map(|h| (h.ascender().to_i16(), h.descender().to_i16()))
+            .unwrap_or(((upem as i16).saturating_mul(4) / 5, -(upem as i16) / 5));
         let ps_name = face
-            .names()
-            .into_iter()
-            .find(|n| n.name_id == ttf_parser::name_id::POST_SCRIPT_NAME)
-            .and_then(|n| n.to_string())
+            .localized_strings(StringId::POSTSCRIPT_NAME)
+            .next()
+            .map(|s| s.to_string())
             .filter(|s| !s.is_empty() && s.is_ascii())
             .unwrap_or_else(|| "OFDSubsetFont".to_string());
 
@@ -93,9 +106,9 @@ impl PreparedFont {
             postscript_name: format!("OFDMGR+{ps_name}"),
             is_cff,
             units_per_em: upem,
-            ascent: face.ascender(),
-            descent: face.descender(),
-            bbox: [gb.x_min, gb.y_min, gb.x_max, gb.y_max],
+            ascent,
+            descent,
+            bbox: [head.x_min(), head.y_min(), head.x_max(), head.y_max()],
             font_stream,
             char_to_cid,
             cid_info,

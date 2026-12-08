@@ -19,15 +19,24 @@ fn text_shape_rasterizes_into_clip_mask() {
         .expect("fixture embedded font")
         .clone();
     let prepared = ofd_core::cff::usable_font(source_font.data.as_deref().unwrap()).unwrap();
-    let face = ttf_parser::Face::parse(&prepared.data, 0).unwrap();
+    let face = skrifa::FontRef::from_index(&prepared.data, 0).unwrap();
+    let metrics = {
+        use skrifa::MetadataProvider;
+        face.glyph_metrics(
+            skrifa::instance::Size::unscaled(),
+            skrifa::instance::LocationRef::default(),
+        )
+    };
     let cid_map = prepared.cid_to_gid.as_ref().expect("CID-keyed font");
     let (&cid, _) = cid_map
         .iter()
         .filter(|(_, gid)| **gid != 0)
         .filter_map(|entry| {
-            let bounds = face.glyph_bounding_box(ttf_parser::GlyphId(*entry.1))?;
-            (bounds.width() > 0 && bounds.height() > 0).then(|| {
-                let area = i32::from(bounds.width()) * i32::from(bounds.height());
+            let bounds = metrics.bounds(skrifa::GlyphId::new(u32::from(*entry.1)))?;
+            let w = bounds.x_max - bounds.x_min;
+            let h = bounds.y_max - bounds.y_min;
+            (w > 0.0 && h > 0.0).then(|| {
+                let area = (w * h) as i64;
                 (entry, area)
             })
         })

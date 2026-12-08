@@ -93,22 +93,12 @@ impl Container {
         let mut normalized_names: HashMap<String, Option<String>> = HashMap::new();
         for i in 0..archive.len() {
             let file = archive.by_index(i)?;
-            let name = file.name().to_string();
-            let key = normalized_name(&name);
-            normalized_names
-                .entry(key)
-                .and_modify(|entry| {
-                    if entry.as_deref() != Some(name.as_str()) {
-                        *entry = None;
-                    }
-                })
-                .or_insert_with(|| Some(name));
+            let name = file.name()?.into_owned();
 
             let size = file.size();
             if size > limits.max_entry_bytes {
                 return Err(OfdError::ResourceLimit(format!(
-                    "entry {:?} declares {size} uncompressed bytes; per-entry limit is {}",
-                    file.name(),
+                    "entry {name:?} declares {size} uncompressed bytes; per-entry limit is {}",
                     limits.max_entry_bytes
                 )));
             }
@@ -124,11 +114,20 @@ impl Container {
             let compressed = file.compressed_size();
             if compressed > 0 && size > compressed.saturating_mul(limits.max_compression_ratio) {
                 return Err(OfdError::ResourceLimit(format!(
-                    "entry {:?} exceeds compression-ratio limit {}:1",
-                    file.name(),
+                    "entry {name:?} exceeds compression-ratio limit {}:1",
                     limits.max_compression_ratio
                 )));
             }
+
+            let key = normalized_name(&name);
+            normalized_names
+                .entry(key)
+                .and_modify(|entry| {
+                    if entry.as_deref() != Some(name.as_str()) {
+                        *entry = None;
+                    }
+                })
+                .or_insert_with(|| Some(name));
         }
 
         Ok(Self {
@@ -281,7 +280,7 @@ impl Container {
     /// List all entry names in the container.
     pub fn entry_names(&self) -> Vec<String> {
         (0..self.archive.len())
-            .filter_map(|i| self.archive.name_for_index(i).map(|s| s.to_string()))
+            .filter_map(|i| self.archive.name_for_index(i)?.ok().map(|s| s.into_owned()))
             .collect()
     }
 }
@@ -666,7 +665,7 @@ mod tests {
         comment.extend_from_slice(&0u32.to_le_bytes());
         comment.extend_from_slice(&0u16.to_le_bytes());
         comment.extend_from_slice(b"comment-suffix");
-        writer.set_raw_comment(comment.into_boxed_slice());
+        writer.set_raw_comment(comment.into_boxed_slice()).unwrap();
 
         let bytes = writer.finish().unwrap().into_inner();
         let mut container = Container::open(bytes).unwrap();
@@ -693,20 +692,17 @@ mod tests {
 
     #[test]
     fn failed_oversized_reads_still_exhaust_the_budget() {
-        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
-        let options = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Stored);
-        writer.start_file("a", options).unwrap();
-        writer.write_all(b"12345").unwrap();
-        let mut bytes = writer.finish().unwrap().into_inner();
-
+        let mut bytes = archive(&[("a", b"1234")]);
         let central = bytes
             .windows(4)
             .position(|window| window == CENTRAL_DIRECTORY_HEADER)
             .unwrap();
-        // Lie only in the authoritative central directory: declared size 1,
-        // actual stored data 5. This gets past open-time declared-size checks.
-        bytes[central + 24..central + 28].copy_from_slice(&1u32.to_le_bytes());
+        // Corrupt the CRC32 consistently in both local and central headers so
+        // `zip` yields all 4 decompressed bytes and then fails checksum
+        // verification. The failed read must still charge the budget.
+        bytes[14] ^= 0xff;
+        bytes[central + 16] ^= 0xff;
+
         let limits = ContainerLimits {
             max_archive_bytes: bytes.len() as u64,
             max_entries: 1,
@@ -715,10 +711,7 @@ mod tests {
             max_compression_ratio: 10_000,
         };
         let mut container = Container::open_with_limits(bytes, limits).unwrap();
-        assert!(matches!(
-            container.read("a"),
-            Err(OfdError::ResourceLimit(_))
-        ));
+        assert!(matches!(container.read("a"), Err(OfdError::Io(_))));
         assert_eq!(container.total_read_bytes, 4);
         assert!(matches!(
             container.read("a"),
@@ -736,9 +729,13 @@ mod tests {
             .unwrap();
         let compressed = u64::from(read_u32(&bytes, central + 20).unwrap());
         assert!(compressed < payload.len() as u64);
-        // The central directory lies about the uncompressed length so the
-        // open-time declared-ratio check passes. The stream itself still
-        // expands well past the compressed-byte ratio budget.
+        // Lie consistently in both local and central headers about the
+        // uncompressed length so the open-time declared-ratio and
+        // header-consistency checks pass. Streaming decompression must reject
+        // the entry before expanding the full payload (`zip` >= 9 aborts at
+        // declared_size + 1 with InvalidData; our streaming budget enforces
+        // `compressed * max_compression_ratio` as defense in depth).
+        bytes[22..26].copy_from_slice(&1u32.to_le_bytes());
         bytes[central + 24..central + 28].copy_from_slice(&1u32.to_le_bytes());
         let limits = ContainerLimits {
             max_archive_bytes: bytes.len() as u64,
@@ -750,9 +747,9 @@ mod tests {
         let mut container = Container::open_with_limits(bytes, limits).unwrap();
         assert!(matches!(
             container.read("a"),
-            Err(OfdError::ResourceLimit(_))
+            Err(OfdError::Io(_) | OfdError::ResourceLimit(_))
         ));
-        assert_eq!(container.total_read_bytes, compressed + 1);
+        assert!(container.total_read_bytes <= compressed + 1);
     }
 
     #[test]

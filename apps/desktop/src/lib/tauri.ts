@@ -1,4 +1,3 @@
-import { openPath as openSystemPath, revealItemInDir } from "@tauri-apps/plugin-opener";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
@@ -330,11 +329,11 @@ export async function startBatchExport(request: BatchExportRequest) {
 }
 
 export async function revealExportedFile(path: string) {
-  return revealItemInDir(path);
+  return invoke<void>("reveal_item_in_dir", { path });
 }
 
 export async function openExportedFile(path: string) {
-  return openSystemPath(path);
+  return invoke<void>("open_path", { path });
 }
 
 export async function listenForExportProgress(

@@ -12,12 +12,15 @@ use std::io::Cursor;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use skrifa::instance::{LocationRef, Size};
+use skrifa::outline::{DrawSettings, OutlinePen};
+use skrifa::raw::TableProvider;
+use skrifa::{FontRef, GlyphId, MetadataProvider};
 use tiny_skia::{
     FillRule as SkFillRule, FilterQuality, LineCap as SkLineCap, LineJoin as SkLineJoin, Mask,
     Paint, Path as SkPath, PathBuilder, Pattern as SkPattern, Pixmap, PixmapPaint, Shader,
     SpreadMode, Stroke, StrokeDash, Transform,
 };
-use ttf_parser::{Face, OutlineBuilder};
 
 use crate::error::{OfdError, Result};
 use crate::fonts::{FontResolver, ResolvedFont};
@@ -1046,10 +1049,11 @@ impl<'s, 'a> RenderCtx<'s, 'a> {
             return self.missing_or_invalid(format!("unresolved font id {}", t.font_id));
         };
         let primary_data = primary_font.data.clone();
-        let Ok(primary_face) = Face::parse(&primary_data, primary_font.index) else {
+        let Ok(primary_face) = FontRef::from_index(&primary_data, primary_font.index) else {
             return self.missing_or_invalid(format!("font id {} is not parseable", t.font_id));
         };
-        if primary_face.units_per_em() == 0
+        let primary_upem = face_units_per_em(&primary_face);
+        if primary_upem == 0
             || !t.font_size.is_finite()
             || t.font_size <= 0.0
             || !t.h_scale.is_finite()
@@ -1060,6 +1064,7 @@ impl<'s, 'a> RenderCtx<'s, 'a> {
                 t.common.id, t.font_size
             ));
         }
+        let primary_charmap = primary_face.charmap();
         let h_scale = t.h_scale.max(0.0);
         let read_direction = normalize_direction(t.read_direction);
         let char_direction = normalize_direction(t.char_direction);
@@ -1085,7 +1090,7 @@ impl<'s, 'a> RenderCtx<'s, 'a> {
                 primary_font.trusted_glyph_ids,
                 primary_font.cid_to_gid.as_deref(),
                 |ch| {
-                    let primary = cmap_slot(primary_face.glyph_index(ch), ch);
+                    let primary = cmap_slot(primary_charmap.map(ch), ch);
                     if primary.draw || ch.is_whitespace() {
                         return primary;
                     }
@@ -1096,10 +1101,14 @@ impl<'s, 'a> RenderCtx<'s, 'a> {
                     else {
                         return primary;
                     };
-                    let Ok(fallback_face) = Face::parse(&fallback.data, fallback.index) else {
+                    let Ok(fallback_face) = FontRef::from_index(&fallback.data, fallback.index)
+                    else {
                         return primary;
                     };
-                    let Some(gid) = fallback_face.glyph_index(ch).filter(|glyph| glyph.0 != 0)
+                    let Some(gid) = fallback_face
+                        .charmap()
+                        .map(ch)
+                        .filter(|glyph| *glyph != GlyphId::NOTDEF)
                     else {
                         return primary;
                     };
@@ -1123,14 +1132,18 @@ impl<'s, 'a> RenderCtx<'s, 'a> {
         let parsed_faces = resolved_fonts
             .iter()
             .map(|font| {
-                Face::parse(&font.data, font.index).map_err(|_| {
+                FontRef::from_index(&font.data, font.index).map_err(|_| {
                     OfdError::Render(format!("font id {} fallback is not parseable", t.font_id))
                 })
             })
             .collect::<Result<Vec<_>>>()?;
         let font_scales: Vec<f32> = parsed_faces
             .iter()
-            .map(|face| t.font_size / face.units_per_em() as f32)
+            .map(|face| t.font_size / f32::from(face_units_per_em(face).max(1)))
+            .collect();
+        let outline_collections: Vec<_> = parsed_faces
+            .iter()
+            .map(|face| face.outline_glyphs())
             .collect();
         let italic_shears: Vec<f32> = resolved_fonts
             .iter()
@@ -1154,7 +1167,12 @@ impl<'s, 'a> RenderCtx<'s, 'a> {
                         angle: char_direction as f32,
                         italic_shear: italic_shears[slot.face_index],
                     };
-                    face.outline_glyph(slot.gid, &mut ob);
+                    if let Some(outline) = outline_collections[slot.face_index].get(slot.gid) {
+                        let _ = outline.draw(
+                            DrawSettings::unhinted(Size::unscaled(), LocationRef::default()),
+                            &mut ob,
+                        );
+                    }
                 }
                 // Advance by the explicit OFD delta. When the DeltaX list is
                 // shorter than the glyph count, repeat its last value (producers
@@ -2650,7 +2668,7 @@ fn push_cmd(b: &mut PathBuilder, cmd: &PathCommand) {
 /// One positioned glyph in a text run: the glyph to outline and whether it should
 /// be drawn (a `.notdef`/whitespace slot still consumes a `DeltaX` advance).
 pub(crate) struct GlyphSlot {
-    pub(crate) gid: ttf_parser::GlyphId,
+    pub(crate) gid: GlyphId,
     pub(crate) draw: bool,
     /// Index into the text object's resolved face list. Explicit producer glyph
     /// ids always use face 0; cmap-mapped substitute glyphs may select another
@@ -2658,15 +2676,19 @@ pub(crate) struct GlyphSlot {
     pub(crate) face_index: usize,
 }
 
-pub(crate) fn cmap_slot(gid: Option<ttf_parser::GlyphId>, ch: char) -> GlyphSlot {
+pub(crate) fn cmap_slot(gid: Option<GlyphId>, ch: char) -> GlyphSlot {
     let gid = gid
-        .filter(|glyph| glyph.0 != 0)
-        .unwrap_or(ttf_parser::GlyphId(0));
+        .filter(|glyph| *glyph != GlyphId::NOTDEF)
+        .unwrap_or(GlyphId::NOTDEF);
     GlyphSlot {
         gid,
-        draw: gid.0 != 0 && !ch.is_whitespace(),
+        draw: gid != GlyphId::NOTDEF && !ch.is_whitespace(),
         face_index: 0,
     }
+}
+
+fn face_units_per_em(face: &FontRef) -> u16 {
+    face.head().map(|h| h.units_per_em()).unwrap_or(0)
 }
 
 pub(crate) fn font_face_key(font: &ResolvedFont) -> (usize, u32) {
@@ -2746,7 +2768,7 @@ fn cg_span_slots(
             let id = cg.glyphs.get(k).copied().unwrap_or(0);
             let gid = cid_to_gid.and_then(|m| m.get(&id).copied()).unwrap_or(id);
             GlyphSlot {
-                gid: ttf_parser::GlyphId(gid),
+                gid: GlyphId::new(u32::from(gid)),
                 draw: gid != 0,
                 face_index: 0,
             }
@@ -2768,14 +2790,10 @@ pub(crate) fn advance(deltas: &[f32], i: usize, fallback: f32) -> f32 {
     }
 }
 
-pub(crate) fn glyph_advance(
-    gid: ttf_parser::GlyphId,
-    face: &Face,
-    gscale: f32,
-    font_size: f32,
-) -> f32 {
-    face.glyph_hor_advance(gid)
-        .map(|adv| adv as f32 * gscale)
+pub(crate) fn glyph_advance(gid: GlyphId, face: &FontRef, gscale: f32, font_size: f32) -> f32 {
+    face.glyph_metrics(Size::unscaled(), LocationRef::default())
+        .advance_width(gid)
+        .map(|adv| adv * gscale)
         .unwrap_or(font_size * 0.5)
 }
 
@@ -3850,7 +3868,7 @@ impl<'a> GlyphOutline<'a> {
     }
 }
 
-impl<'a> OutlineBuilder for GlyphOutline<'a> {
+impl<'a> OutlinePen for GlyphOutline<'a> {
     fn move_to(&mut self, x: f32, y: f32) {
         let (px, py) = self.map(x, y);
         self.builder.move_to(px, py);
@@ -5220,14 +5238,15 @@ mod tests {
         let mut probe =
             FontResolver::with_bundled(std::slice::from_ref(&font_resource), &fallback_fonts);
         let primary = probe.resolve(42).unwrap();
-        let primary_face = Face::parse(&primary.data, primary.index).unwrap();
-        assert!(primary_face.glyph_index('中').is_none());
+        let primary_face = FontRef::from_index(&primary.data, primary.index).unwrap();
+        assert!(primary_face.charmap().map('中').is_none());
         let fallback = probe
             .fallback_for_char_styled(42, 400, false, '中')
             .unwrap();
-        assert!(Face::parse(&fallback.data, fallback.index)
+        assert!(FontRef::from_index(&fallback.data, fallback.index)
             .unwrap()
-            .glyph_index('中')
+            .charmap()
+            .map('中')
             .is_some());
 
         let text = GraphicObject::Text(TextObject {
@@ -6267,14 +6286,14 @@ mod tests {
         assert_eq!(s0.code_count, 2);
         let slots0 = cg_span_slots(s0, None, usize::MAX);
         assert_eq!(slots0.len(), 1); // many-to-one: one glyph slot
-        assert_eq!(slots0[0].gid.0, 42);
+        assert_eq!(slots0[0].gid.to_u32(), 42);
 
         assert!(cg_span_at(&transforms, 1).is_none()); // absorbed code, no span starts here
 
         let s2 = cg_span_at(&transforms, 2).unwrap();
         let slots2 = cg_span_slots(s2, None, usize::MAX);
         assert_eq!(slots2.len(), 2); // one-to-many: two glyph slots
-        assert_eq!((slots2[0].gid.0, slots2[1].gid.0), (7, 8));
+        assert_eq!((slots2[0].gid.to_u32(), slots2[1].gid.to_u32()), (7, 8));
 
         let index = cg_transform_index(&transforms);
         assert_eq!(index.get(&0).unwrap().code_count, 2);
@@ -6295,9 +6314,9 @@ mod tests {
         let map: HashMap<u16, u16> = [(94u16, 940u16), (88, 0)].into_iter().collect();
         let slots = cg_span_slots(&cg, Some(&map), usize::MAX);
         assert_eq!(slots.len(), 3); // slot count == GlyphCount, for DeltaX alignment
-        assert_eq!(slots[0].gid.0, 940); // remapped via CID→GID
+        assert_eq!(slots[0].gid.to_u32(), 940); // remapped via CID→GID
         assert!(slots[0].draw && slots[1].draw);
-        assert_eq!(slots[2].gid.0, 0);
+        assert_eq!(slots[2].gid.to_u32(), 0);
         assert!(!slots[2].draw); // .notdef keeps its slot but is not drawn
 
         let explicit_count_wins = CgTransform {
@@ -6320,7 +6339,7 @@ mod tests {
     #[test]
     fn missing_cmap_glyph_keeps_an_undrawn_position_slot() {
         let slot = cmap_slot(None, 'x');
-        assert_eq!(slot.gid.0, 0);
+        assert_eq!(slot.gid.to_u32(), 0);
         assert!(!slot.draw);
     }
 
@@ -6350,19 +6369,19 @@ mod tests {
         let first = glyph_slots_for_run(&['a'], 0, &mut covered_until, &index, true, None, |_| {
             cmap_calls += 1;
             GlyphSlot {
-                gid: ttf_parser::GlyphId(7),
+                gid: GlyphId::new(7),
                 draw: true,
                 face_index: 0,
             }
         });
         assert_eq!(first.len(), 1);
-        assert_eq!(first[0].gid.0, 42);
+        assert_eq!(first[0].gid.to_u32(), 42);
         assert_eq!(covered_until, 2);
 
         let second = glyph_slots_for_run(&['b'], 1, &mut covered_until, &index, true, None, |_| {
             cmap_calls += 1;
             GlyphSlot {
-                gid: ttf_parser::GlyphId(8),
+                gid: GlyphId::new(8),
                 draw: true,
                 face_index: 0,
             }
@@ -6373,13 +6392,13 @@ mod tests {
         let third = glyph_slots_for_run(&['c'], 2, &mut covered_until, &index, true, None, |_| {
             cmap_calls += 1;
             GlyphSlot {
-                gid: ttf_parser::GlyphId(9),
+                gid: GlyphId::new(9),
                 draw: true,
                 face_index: 0,
             }
         });
         assert_eq!(third.len(), 1);
-        assert_eq!(third[0].gid.0, 9);
+        assert_eq!(third[0].gid.to_u32(), 9);
         assert_eq!(cmap_calls, 1);
     }
 

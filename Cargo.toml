@@ -16,12 +16,12 @@ repository = "https://github.com/feuvan/ofdmanager"
 
 [workspace.dependencies]
 # Container / XML
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9.9", default-features = false, features = ["deflate"] }
 roxmltree = "0.20"
 encoding_rs = "0.8"
 # Fonts & text
-ttf-parser = "0.24"
-fontdb = { version = "0.21", default-features = false, features = ["std"] }
+skrifa = "0.42"
+fontdb = { version = "0.24", default-features = false, features = ["std"] }
 # Rasterizer
 tiny-skia = "0.11"
 # Images
@@ -29,7 +29,7 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 moxcms = "0.8"
 justbig2 = "0.2"
 # Crypto (signature digest & SM2 authenticity verification — GM SM2/SM3 etc.)
-sm2 = { version = "0.13", default-features = false, features = ["dsa", "arithmetic"] }
+sm2 = { version = "0.14", default-features = false, features = ["dsa", "arithmetic"] }
 sm3 = "0.4"
 sha1 = "0.10"
 sha2 = "0.10"

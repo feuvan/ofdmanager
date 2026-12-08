@@ -117,12 +117,14 @@ jobs:
           args: ${{ matrix.args }}
 
   checksums:
-    name: Generate checksums
+    name: Publish SBOM & checksums
     needs: [create-release, build]
     permissions:
       contents: write
     runs-on: ubuntu-22.04
     steps:
+      - uses: actions/checkout@v6
+
       - name: Download release assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -131,6 +133,7 @@ jobs:
           gh release download "$RELEASE_TAG" \
             --repo "${{ github.repository }}" \
             --dir release-assets
+          cp sbom.cdx.json "release-assets/ofdmanager-${RELEASE_TAG}.cdx.json"
 
       - name: Generate SHA256SUMS
         run: |
@@ -141,10 +144,12 @@ jobs:
               | xargs -0 sha256sum
           ) > SHA256SUMS.txt
 
-      - name: Upload SHA256SUMS
+      - name: Upload SBOM and SHA256SUMS
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release upload "$RELEASE_TAG" SHA256SUMS.txt \
+          gh release upload "$RELEASE_TAG" \
+            "release-assets/ofdmanager-${RELEASE_TAG}.cdx.json" \
+            SHA256SUMS.txt \
             --repo "${{ github.repository }}" \
             --clobber

@@ -357,9 +357,13 @@ impl FontResolver {
         let descriptor = match self.by_id.get(&font_id)? {
             // 1. Embedded face wins — exact, matches every implementation.
             FontSource::Embedded(bytes, cid_to_gid) => {
-                let face_is_italic = ttf_parser::Face::parse(bytes, 0)
-                    .ok()
-                    .is_some_and(|face| face.is_italic());
+                let face_is_italic =
+                    skrifa::FontRef::from_index(bytes, 0)
+                        .ok()
+                        .is_some_and(|face| {
+                            use skrifa::MetadataProvider;
+                            face.attributes().style != skrifa::attribute::Style::Normal
+                        });
                 return Some(ResolvedFont {
                     data: bytes.clone(),
                     index: 0,
@@ -500,10 +504,11 @@ fn same_face(left: &ResolvedFont, right: &ResolvedFont) -> bool {
 }
 
 fn resolved_font_has_char(font: &ResolvedFont, ch: char) -> bool {
-    ttf_parser::Face::parse(&font.data, font.index)
+    use skrifa::MetadataProvider;
+    skrifa::FontRef::from_index(&font.data, font.index)
         .ok()
-        .and_then(|face| face.glyph_index(ch))
-        .is_some_and(|glyph| glyph.0 != 0)
+        .and_then(|face| face.charmap().map(ch))
+        .is_some_and(|glyph| glyph != skrifa::GlyphId::NOTDEF)
 }
 
 fn query_family(

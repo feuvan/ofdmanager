@@ -11,7 +11,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use ttf_parser::Face;
+use skrifa::raw::TableProvider;
+use skrifa::{FontRef, MetadataProvider};
 
 use crate::error::{OfdError, Result};
 use crate::fonts::FontResolver;
@@ -368,15 +369,19 @@ impl<'e, 'a> ExtractCtx<'e, 'a> {
             .resolve_styled(t.font_id, t.weight, t.italic);
         let face_opt = resolved
             .as_ref()
-            .and_then(|f| Face::parse(&f.data, f.index).ok());
+            .and_then(|f| FontRef::from_index(&f.data, f.index).ok());
         let (asc_ratio, desc_ratio) = face_opt
             .as_ref()
-            .filter(|f| f.units_per_em() > 0)
-            .map(|f| {
-                let upem = f.units_per_em() as f32;
-                let asc = (f.ascender() as f32 / upem).clamp(0.65, 1.15);
-                let desc = ((-f.descender()) as f32 / upem).clamp(0.10, 0.40);
-                (asc, desc)
+            .and_then(|f| {
+                let upem = f.head().ok()?.units_per_em();
+                if upem == 0 {
+                    return None;
+                }
+                let hhea = f.hhea().ok()?;
+                let upem = f32::from(upem);
+                let asc = (f32::from(hhea.ascender().to_i16()) / upem).clamp(0.65, 1.15);
+                let desc = (f32::from(-hhea.descender().to_i16()) / upem).clamp(0.10, 0.40);
+                Some((asc, desc))
             })
             .unwrap_or((0.88, 0.16));
 
@@ -554,11 +559,12 @@ impl<'e, 'a> ExtractCtx<'e, 'a> {
     }
 }
 
-fn estimate_char_advance(ch: char, face: Option<&Face>, font_size: f32, h_scale: f32) -> f32 {
+fn estimate_char_advance(ch: char, face: Option<&FontRef>, font_size: f32, h_scale: f32) -> f32 {
     if let Some(face) = face {
-        if face.units_per_em() > 0 {
-            if let Some(gid) = face.glyph_index(ch) {
-                let gscale = font_size / face.units_per_em() as f32;
+        let upem = face.head().map(|h| h.units_per_em()).unwrap_or(0);
+        if upem > 0 {
+            if let Some(gid) = face.charmap().map(ch) {
+                let gscale = font_size / f32::from(upem);
                 return glyph_advance(gid, face, gscale, font_size) * h_scale;
             }
         }

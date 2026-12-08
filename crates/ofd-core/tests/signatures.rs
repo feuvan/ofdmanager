@@ -128,7 +128,7 @@ fn tampering_signature_xml_is_detected_by_data_hash_check() {
             .compression_method(zip::CompressionMethod::Deflated);
         for i in 0..reader.len() {
             let mut f = reader.by_index(i).unwrap();
-            let name = f.name().to_string();
+            let name = f.name().unwrap().into_owned();
             let mut data = Vec::new();
             f.read_to_end(&mut data).unwrap();
             if name.ends_with("Signature.xml") {

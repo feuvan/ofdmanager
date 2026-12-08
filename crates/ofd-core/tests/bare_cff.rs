@@ -1,6 +1,7 @@
 //! Regression: zsbk's bare-CFF embedded font (AdobeSongStd-Light, id 766) must
 //! be usable via the synthesised OTTO wrapper — no parse warning, and it
-//! resolves to a face ttf-parser can outline.
+//! resolves to a face skrifa can outline.
+use skrifa::raw::TableProvider;
 use std::path::PathBuf;
 fn fdir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures")
@@ -21,8 +22,8 @@ fn bare_cff_font_is_usable() {
     // Font 766 (bare CFF) resolves to a parseable face.
     let mut r = ofd_core::fonts::FontResolver::new(&doc.resources.fonts);
     let rf = r.resolve(766).expect("font 766 resolves");
-    let face = ttf_parser::Face::parse(&rf.data, rf.index).expect("wrapped CFF parses");
-    assert!(face.number_of_glyphs() > 0);
+    let face = skrifa::FontRef::from_index(&rf.data, rf.index).expect("wrapped CFF parses");
+    assert!(face.maxp().expect("maxp").num_glyphs() > 0);
 
     // Re-processing an already wrapped CID-keyed CFF must retain its CID→GID
     // mapping; otherwise explicit OFD glyph ids address the wrong outlines.

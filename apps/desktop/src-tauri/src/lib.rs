@@ -1929,11 +1929,79 @@ fn build_app_menu(app: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<tau
         .build()
 }
 
+#[tauri::command]
+fn open_path(path: String) -> Result<(), String> {
+    let canonical = canonicalize_existing_path(&path)?;
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("open");
+        c.arg("--").arg(&canonical);
+        c
+    };
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("explorer.exe");
+        c.arg(&canonical);
+        c
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut cmd = {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(&canonical);
+        c
+    };
+    cmd.spawn()
+        .map_err(|err| format!("无法打开路径 {}: {err}", canonical.display()))?;
+    Ok(())
+}
+
+#[tauri::command]
+fn reveal_item_in_dir(path: String) -> Result<(), String> {
+    let canonical = canonicalize_existing_path(&path)?;
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("open");
+        c.arg("-R").arg("--").arg(&canonical);
+        c
+    };
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("explorer.exe");
+        c.arg(format!("/select,{}", canonical.display()));
+        c
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut cmd = {
+        let target = if canonical.is_dir() {
+            canonical.as_path()
+        } else {
+            canonical.parent().unwrap_or(canonical.as_path())
+        };
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(target);
+        c
+    };
+    cmd.spawn()
+        .map_err(|err| format!("无法在文件夹中显示 {}: {err}", canonical.display()))?;
+    Ok(())
+}
+
+fn canonicalize_existing_path(raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("路径不能为空".into());
+    }
+    let path = PathBuf::from(trimmed);
+    if !path.exists() {
+        return Err(format!("文件或目录不存在: {}", path.display()));
+    }
+    std::fs::canonicalize(&path).map_err(|err| format!("无法解析路径 {}: {err}", path.display()))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_opener::init())
         .manage(AppState::new())
         .setup(|app| {
             let menu = build_app_menu(app.handle())?;
@@ -1956,6 +2024,8 @@ pub fn run() {
             cancel_export,
             print_document,
             start_batch_export,
+            open_path,
+            reveal_item_in_dir,
         ])
         .build(tauri::generate_context!())
         .expect("failed to build OFD Manager");

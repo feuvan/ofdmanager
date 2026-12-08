@@ -15,10 +15,12 @@ fi
 
 rust_changed=false
 frontend_changed=false
+sbom_inputs_changed=false
 
 if [[ "$run_all" == "1" ]]; then
   rust_changed=true
   frontend_changed=true
+  sbom_inputs_changed=true
 else
   while IFS= read -r path; do
     [[ -z "$path" ]] && continue
@@ -28,6 +30,11 @@ else
         ;;
       apps/desktop/*)
         frontend_changed=true
+        ;;
+    esac
+    case "$path" in
+      Cargo.toml|Cargo.lock|crates/*/Cargo.toml|apps/desktop/src-tauri/Cargo.toml|apps/desktop/package.json|apps/desktop/package-lock.json|scripts/fetch-fonts.sh|scripts/generate-sbom.py|sbom.cdx.json)
+        sbom_inputs_changed=true
         ;;
     esac
   done <<< "$staged_files"
@@ -73,6 +80,13 @@ if [[ "$frontend_changed" == true ]]; then
 
   printf '%s\n' "[pre-commit] npm run build"
   npm --prefix apps/desktop run build
+fi
+
+if [[ "$sbom_inputs_changed" == true ]]; then
+  if command -v python3 >/dev/null 2>&1; then
+    printf '%s\n' "[pre-commit] checking CycloneDX SBOM freshness"
+    python3 scripts/generate-sbom.py --check
+  fi
 fi
 
 printf '%s\n' "[pre-commit] checks passed"

@@ -160,3 +160,31 @@ jobs:
 
       - name: Test
         run: cargo test --workspace --locked
+
+  security-sbom:
+    name: Security audit & SBOM
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Audit Rust dependencies & licenses (cargo-deny)
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories licenses bans sources
+
+      - name: Audit frontend npm dependencies
+        working-directory: apps/desktop
+        run: npm audit --audit-level=moderate
+
+      - name: Verify CycloneDX SBOM is up to date
+        run: python3 scripts/generate-sbom.py --check
