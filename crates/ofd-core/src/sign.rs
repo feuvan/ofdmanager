@@ -22,17 +22,17 @@
 //!    `TrustStatus::UntrustedNoAnchor` from CA-trusted verification.
 
 use base64::Engine;
-use der::{Decode, Encode};
+use der::{Decode, Encode, Tagged};
 use digest::Digest;
 use sm2::dsa::{signature::Verifier, Signature as Sm2Signature, VerifyingKey as Sm2VerifyingKey};
-use x509_cert::Certificate;
+use x509_cert::{crl::CertificateList, Certificate};
 
 use crate::container::{Container, ContainerLimits};
 use crate::error::{OfdError, Result};
 use crate::model::{Signature, SignatureType};
 use crate::ses::{
-    decode_cms_signed_data, decode_oid_bytes, decode_ses_seal_der, decode_ses_signature,
-    decode_sm2_rs_64, CmsSignerId,
+    decode_cms_signed_data, decode_oid_bytes, decode_pkcs7_certificates, decode_ses_seal_der,
+    decode_ses_signature, decode_sm2_rs_64, CmsSignerId,
 };
 
 /// Default SM2 distinguishing identifier per GM/T 0009-2012 §10.
@@ -41,6 +41,12 @@ const OID_SM3_WITH_SM2: &str = "1.2.156.10197.1.501";
 const OID_SM2_SIGN: &str = "1.2.156.10197.1.301.1";
 const OID_SM2_CURVE: &str = "1.2.156.10197.1.301";
 const OID_EC_PUBLIC_KEY: &str = "1.2.840.10045.2.1";
+const OID_RSA_ENCRYPTION: &str = "1.2.840.113549.1.1.1";
+const OID_MD5_WITH_RSA: &str = "1.2.840.113549.1.1.4";
+const OID_SHA1_WITH_RSA: &str = "1.2.840.113549.1.1.5";
+const OID_SHA256_WITH_RSA: &str = "1.2.840.113549.1.1.11";
+const OID_SHA384_WITH_RSA: &str = "1.2.840.113549.1.1.12";
+const OID_SHA512_WITH_RSA: &str = "1.2.840.113549.1.1.13";
 const OID_CN: &str = "2.5.4.3";
 const OID_O: &str = "2.5.4.10";
 const OID_OU: &str = "2.5.4.11";
@@ -107,12 +113,28 @@ pub enum CryptoStatus {
 pub enum TrustStatus {
     /// Signer certificate was cryptographically verified against a caller-supplied trust anchor.
     TrustedByAnchor,
+    /// Signer certificate (or an issuing CA in its chain) appears on a cryptographically
+    /// verified Certificate Revocation List (CRL, RFC 5280 §5).
+    CertRevoked(String),
     /// Signer certificate parsed cleanly, but no matching CA trust anchor was supplied.
     UntrustedNoAnchor,
     /// Certificate could not be parsed or had invalid structure.
     CertInvalid(String),
     /// No signer certificate was present in `SignedValue`.
     NoCertificate,
+}
+
+/// Parsed human-readable metadata from an X.509 Certificate Revocation List (CRL).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CrlInfo {
+    pub issuer_cn: Option<String>,
+    pub issuer_org: Option<String>,
+    pub this_update: String,
+    pub next_update: Option<String>,
+    pub revoked_count: usize,
+    pub signature_alg: String,
+    /// Uppercase colon-separated SHA-256 fingerprint of the DER CRL.
+    pub sha256_fingerprint: String,
 }
 
 /// Parsed human-readable metadata from an X.509 certificate.
@@ -128,6 +150,10 @@ pub struct CertificateInfo {
     pub not_after: String,
     pub public_key_alg: String,
     pub self_signed: bool,
+    /// Uppercase colon-separated SHA-256 fingerprint of the DER certificate.
+    pub sha256_fingerprint: String,
+    /// True when BasicConstraints (`2.5.29.19`) sets `cA = TRUE`.
+    pub is_ca: bool,
 }
 
 /// Metadata extracted from an embedded GB/T 38540 / GM/T 0031 `SESeal`.
@@ -149,6 +175,9 @@ pub struct VerifyOptions {
     pub limits: ContainerLimits,
     /// Optional DER-encoded CA root/issuer X.509 certificates trusted by the host.
     pub trust_anchors: Vec<Vec<u8>>,
+    /// Optional DER-encoded X.509 Certificate Revocation Lists (CRLs) checked
+    /// against every certificate along the signer's trust chain.
+    pub crls: Vec<Vec<u8>>,
 }
 
 /// Full multi-layer verification result for one signature.
@@ -222,47 +251,405 @@ pub fn verify_with_limits(
         VerifyOptions {
             limits,
             trust_anchors: Vec::new(),
+            crls: Vec::new(),
         },
     )
 }
 
-/// Parse one or more X.509 certificates from PEM (`-----BEGIN CERTIFICATE-----`)
-/// or raw DER bytes for use in [`VerifyOptions::trust_anchors`].
+/// Parse one or more X.509 certificates from PEM (`-----BEGIN CERTIFICATE-----`),
+/// PEM PKCS#7 (`-----BEGIN PKCS7-----`), DER PKCS#7 / `.p7b` / `.p7c` bundles
+/// (such as China Tax `taxca.p7b`), or raw DER `.cer`/`.crt`/`.der` bytes for
+/// use in [`VerifyOptions::trust_anchors`].
 pub fn parse_trust_anchors_pem_or_der(bytes: &[u8]) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    fn push_valid(
+        der: Vec<u8>,
+        out: &mut Vec<Vec<u8>>,
+        seen: &mut std::collections::HashSet<Vec<u8>>,
+    ) {
+        if Certificate::from_der(&der).is_ok() && seen.insert(der.clone()) {
+            out.push(der);
+        }
+    }
+
     if let Ok(text) = std::str::from_utf8(bytes) {
-        if text.contains("-----BEGIN CERTIFICATE-----") {
-            let mut in_block = false;
+        if text.contains("-----BEGIN CERTIFICATE-----") || text.contains("-----BEGIN PKCS7-----") {
+            enum BlockKind {
+                Cert,
+                Pkcs7,
+            }
+            let mut active: Option<BlockKind> = None;
             let mut b64 = String::new();
             for line in text.lines() {
                 let trimmed = line.trim();
                 if trimmed == "-----BEGIN CERTIFICATE-----" {
-                    in_block = true;
+                    active = Some(BlockKind::Cert);
+                    b64.clear();
+                } else if trimmed == "-----BEGIN PKCS7-----" {
+                    active = Some(BlockKind::Pkcs7);
                     b64.clear();
                 } else if trimmed == "-----END CERTIFICATE-----" {
-                    if in_block {
+                    if matches!(active, Some(BlockKind::Cert)) {
                         if let Ok(der) = base64::engine::general_purpose::STANDARD.decode(&b64) {
-                            if Certificate::from_der(&der).is_ok() {
-                                out.push(der);
+                            push_valid(der, &mut out, &mut seen);
+                        }
+                    }
+                    active = None;
+                    b64.clear();
+                } else if trimmed == "-----END PKCS7-----" {
+                    if matches!(active, Some(BlockKind::Pkcs7)) {
+                        if let Ok(p7_der) = base64::engine::general_purpose::STANDARD.decode(&b64) {
+                            for cert_der in decode_pkcs7_certificates(&p7_der) {
+                                push_valid(cert_der, &mut out, &mut seen);
                             }
                         }
                     }
-                    in_block = false;
+                    active = None;
                     b64.clear();
-                } else if in_block {
+                } else if active.is_some() {
                     b64.push_str(trimmed);
                 }
             }
+            if !out.is_empty() {
+                return out;
+            }
+        }
+    }
+
+    // Try DER PKCS#7 / .p7b / .p7c certificate bundle first.
+    let p7_certs = decode_pkcs7_certificates(bytes);
+    if !p7_certs.is_empty() {
+        for cert_der in p7_certs {
+            push_valid(cert_der, &mut out, &mut seen);
+        }
+        if !out.is_empty() {
             return out;
         }
     }
-    if Certificate::from_der(bytes).is_ok() {
-        out.push(bytes.to_vec());
+
+    // Fallback 1: single raw DER X.509 certificate.
+    push_valid(bytes.to_vec(), &mut out, &mut seen);
+    if !out.is_empty() {
+        return out;
+    }
+
+    // Fallback 2: bare Base64 without PEM headers (used by China's official
+    // rootca.gov.cn `.cer` files — raw `MII...` Base64-encoded DER or PKCS#7).
+    let compact: Vec<u8> = bytes
+        .iter()
+        .copied()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if !compact.is_empty() {
+        if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(&compact) {
+            let p7 = decode_pkcs7_certificates(&decoded);
+            if !p7.is_empty() {
+                for cert_der in p7 {
+                    push_valid(cert_der, &mut out, &mut seen);
+                }
+            } else {
+                push_valid(decoded, &mut out, &mut seen);
+            }
+        }
     }
     out
 }
 
-/// Verify signatures with full control over container limits and trusted CA anchors.
+/// Inspect a DER-encoded X.509 certificate and return its metadata (subject,
+/// issuer, validity, algorithm, CA flag, and SHA-256 fingerprint).
+pub fn inspect_certificate_der(der: &[u8]) -> Option<CertificateInfo> {
+    let (info, _, _) = parse_and_check_cert(der, &[], &[], &[]);
+    info
+}
+
+/// Parse one or more X.509 CRLs from DER (`.crl`), PEM (`-----BEGIN X509 CRL-----`),
+/// or bare Base64 bytes for use in [`VerifyOptions::crls`].
+pub fn parse_crls_pem_or_der(bytes: &[u8]) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    fn push_valid(
+        der: Vec<u8>,
+        out: &mut Vec<Vec<u8>>,
+        seen: &mut std::collections::HashSet<Vec<u8>>,
+    ) {
+        if CertificateList::from_der(&der).is_ok() && seen.insert(der.clone()) {
+            out.push(der);
+        }
+    }
+
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        if text.contains("-----BEGIN X509 CRL-----") {
+            let mut active = false;
+            let mut b64 = String::new();
+            for line in text.lines() {
+                let trimmed = line.trim();
+                if trimmed == "-----BEGIN X509 CRL-----" {
+                    active = true;
+                    b64.clear();
+                } else if trimmed == "-----END X509 CRL-----" {
+                    if active {
+                        if let Ok(der) = base64::engine::general_purpose::STANDARD.decode(&b64) {
+                            push_valid(der, &mut out, &mut seen);
+                        }
+                    }
+                    active = false;
+                    b64.clear();
+                } else if active {
+                    b64.push_str(trimmed);
+                }
+            }
+            if !out.is_empty() {
+                return out;
+            }
+        }
+    }
+
+    push_valid(bytes.to_vec(), &mut out, &mut seen);
+    if !out.is_empty() {
+        return out;
+    }
+
+    let compact: Vec<u8> = bytes
+        .iter()
+        .copied()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if !compact.is_empty() {
+        if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(&compact) {
+            push_valid(decoded, &mut out, &mut seen);
+        }
+    }
+    out
+}
+
+/// Inspect a DER-encoded X.509 CRL and return its summary metadata.
+pub fn inspect_crl_der(der: &[u8]) -> Option<CrlInfo> {
+    let crl = CertificateList::from_der(der).ok()?;
+    let issuer_cn = find_rdn_attr(&crl.tbs_cert_list.issuer, OID_CN);
+    let issuer_org = find_rdn_attr(&crl.tbs_cert_list.issuer, OID_O);
+    let this_update = crl.tbs_cert_list.this_update.to_string();
+    let next_update = crl.tbs_cert_list.next_update.map(|t| t.to_string());
+    let revoked_count = crl
+        .tbs_cert_list
+        .revoked_certificates
+        .as_ref()
+        .map_or(0, Vec::len);
+    let sig_oid = crl.signature_algorithm.oid.to_string();
+    let signature_alg = match sig_oid.as_str() {
+        OID_SM3_WITH_SM2 => "SM3withSM2".to_string(),
+        OID_SHA256_WITH_RSA => "SHA256withRSA".to_string(),
+        OID_SHA1_WITH_RSA => "SHA1withRSA".to_string(),
+        OID_SHA384_WITH_RSA => "SHA384withRSA".to_string(),
+        OID_SHA512_WITH_RSA => "SHA512withRSA".to_string(),
+        OID_MD5_WITH_RSA => "MD5withRSA".to_string(),
+        _ => sig_oid,
+    };
+    let sha256_fingerprint = sha2::Sha256::digest(der)
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect::<Vec<_>>()
+        .join(":");
+    Some(CrlInfo {
+        issuer_cn,
+        issuer_org,
+        this_update,
+        next_update,
+        revoked_count,
+        signature_alg,
+        sha256_fingerprint,
+    })
+}
+
+/// An authoritative root CA certificate compiled directly into the binary via
+/// `include_bytes!`, protecting the trust root against local filesystem hooks.
+#[derive(Debug, Clone)]
+pub struct BuiltinRootCert {
+    pub label: &'static str,
+    pub source_url: &'static str,
+    pub der: Vec<u8>,
+}
+
+const BUILTIN_NRCAC_ROOTS: &[(&str, &str, &[u8])] = &[
+    (
+        "国家电子认证根证书 · 社会公众应用 (SM2, 2054)",
+        "https://www.rootca.gov.cn/CAzs/gCAzs/gjdzrzgzsyqh/list.shtml",
+        include_bytes!("../assets/roots/nrcac-public-sm2-2054.der"),
+    ),
+    (
+        "国家电子认证根证书 · 公务人员应用 (SM2, 2054)",
+        "https://www.rootca.gov.cn/CAzs/gCAzs/gjdzrzgzsyqh/list.shtml",
+        include_bytes!("../assets/roots/nrcac-civil-servant-sm2-2054.der"),
+    ),
+    (
+        "国家电子认证根证书 · 设备应用 (SM2, 2054)",
+        "https://www.rootca.gov.cn/CAzs/gCAzs/gjdzrzgzsyqh/list.shtml",
+        include_bytes!("../assets/roots/nrcac-device-sm2-2054.der"),
+    ),
+    (
+        "国家电子认证根证书 · 社会公众应用 (RSA, 原有效期)",
+        "https://www.rootca.gov.cn/CAzs/gCAzs/gjdzrzgzswyq/list.shtml",
+        include_bytes!("../assets/roots/nrcac-public-rsa-2025.der"),
+    ),
+    (
+        "国家电子认证根证书 · 社会公众应用 (SM2, 2042)",
+        "https://www.rootca.gov.cn/CAzs/gCAzs/gjdzrzgzswyq/list.shtml",
+        include_bytes!("../assets/roots/nrcac-public-sm2-2042.der"),
+    ),
+    (
+        "国家电子认证根证书 · 公务人员应用 (SM2, 2044)",
+        "https://www.rootca.gov.cn/CAzs/gCAzs/gjdzrzgzswyq/list.shtml",
+        include_bytes!("../assets/roots/nrcac-civil-servant-sm2-2044.der"),
+    ),
+    (
+        "国家电子认证根证书 · 设备应用 (SM2, 2044)",
+        "https://www.rootca.gov.cn/CAzs/gCAzs/gjdzrzgzswyq/list.shtml",
+        include_bytes!("../assets/roots/nrcac-device-sm2-2044.der"),
+    ),
+];
+
+const BUILTIN_CHINATAX_P7B: &[u8] = include_bytes!("../assets/roots/chinatax-ca.p7b");
+
+/// Return all compiled-in national root CA certificates (NRCAC SM2/RSA roots +
+/// China Tax electronic invoice CA bundle).
+///
+/// Because these bytes live in read-only binary `.rodata`, they cannot be
+/// replaced by filesystem hooks and serve as the cryptographic root of trust
+/// for verifying synced operating CAs and CRLs.
+pub fn builtin_root_anchors() -> Vec<BuiltinRootCert> {
+    let mut out = Vec::with_capacity(BUILTIN_NRCAC_ROOTS.len() + 4);
+    let mut seen = std::collections::HashSet::new();
+    for &(label, source_url, der) in BUILTIN_NRCAC_ROOTS {
+        if Certificate::from_der(der).is_ok() && seen.insert(der.to_vec()) {
+            out.push(BuiltinRootCert {
+                label,
+                source_url,
+                der: der.to_vec(),
+            });
+        }
+    }
+    for der in parse_trust_anchors_pem_or_der(BUILTIN_CHINATAX_P7B) {
+        if seen.insert(der.clone()) {
+            out.push(BuiltinRootCert {
+                label: "国家税务总局电子发票 CA 证书",
+                source_url: "https://inv-veri.chinatax.gov.cn/fpcygzfw/static_res/files/download/zhfwpt/taxca.p7b",
+                der,
+            });
+        }
+    }
+    out
+}
+
+const BUILTIN_APP_CAS: &[(&str, &str, &[u8])] = &[
+    (
+        "西部安全认证中心一级运营 CA (CWCA SM2)",
+        "https://www.rootca.gov.cn/CAzs/yyCAzs/list.shtml",
+        include_bytes!("../assets/roots/cwca-sm2.der"),
+    ),
+    (
+        "西部安全认证中心二级子 CA · 宁夏/民航中航信 (NXCA SM2)",
+        "https://cwca.aisino.com/387239352241226944.html?no=71757ceb22369a60fd",
+        include_bytes!("../assets/roots/cwca-nxca-sm2.der"),
+    ),
+    (
+        "西部安全认证中心二级子 CA · 航天信息 (HXCA/aica SM2)",
+        "https://cwca.aisino.com/387239352241226944.html?no=71757ceb22369a60fd",
+        include_bytes!("../assets/roots/cwca-hxca-aisino-sm2.der"),
+    ),
+    (
+        "西部安全认证中心二级子 CA · 政务 (ZWCA SM2)",
+        "https://cwca.aisino.com/387239352241226944.html?no=71757ceb22369a60fd",
+        include_bytes!("../assets/roots/cwca-zwca-sm2.der"),
+    ),
+    (
+        "西部安全认证中心二级子 CA · 西藏 (XZCA SM2)",
+        "https://cwca.aisino.com/387239352241226944.html?no=71757ceb22369a60fd",
+        include_bytes!("../assets/roots/cwca-xzca-sm2.der"),
+    ),
+    (
+        "西部安全认证中心二级子 CA · 国家粮食局 (LSCA SM2)",
+        "https://cwca.aisino.com/387239352241226944.html?no=71757ceb22369a60fd",
+        include_bytes!("../assets/roots/cwca-lsca-sm2.der"),
+    ),
+];
+
+/// Return compiled-in operating & Level-2 sub-CA certificates that chain
+/// cryptographically to [`builtin_root_anchors`] (e.g. CWCA / NXCA / AISINO
+/// HXCA SM2 chains used by CAAC airline e-tickets and AISINO invoices).
+pub fn builtin_app_ca_anchors() -> Vec<BuiltinRootCert> {
+    let mut out = Vec::with_capacity(BUILTIN_APP_CAS.len());
+    let mut seen = std::collections::HashSet::new();
+    for &(label, source_url, der) in BUILTIN_APP_CAS {
+        if Certificate::from_der(der).is_ok() && seen.insert(der.to_vec()) {
+            out.push(BuiltinRootCert {
+                label,
+                source_url,
+                der: der.to_vec(),
+            });
+        }
+    }
+    out
+}
+
+/// Cryptographically check whether `cert_der` is directly signed by any
+/// certificate in `issuer_ders` (SM2-with-SM3 or RSA PKCS#1 v1.5).
+pub fn verify_cert_signed_by_any(cert_der: &[u8], issuer_ders: &[Vec<u8>]) -> bool {
+    let Ok(child) = Certificate::from_der(cert_der) else {
+        return false;
+    };
+    issuer_ders.iter().any(|issuer_der| {
+        Certificate::from_der(issuer_der)
+            .map(|issuer| verify_cert_issued_by(&child, &issuer))
+            .unwrap_or(false)
+    })
+}
+
+/// Cryptographically check whether `cert_der` chains up (1..=6 hops) through
+/// `intermediates` to any trusted root CA in `trust_roots` (SM2 or RSA).
+pub fn verify_cert_chains_to_any(
+    cert_der: &[u8],
+    intermediates: &[Vec<u8>],
+    trust_roots: &[Vec<u8>],
+) -> bool {
+    let Ok(leaf) = Certificate::from_der(cert_der) else {
+        return false;
+    };
+    let root_certs: Vec<Certificate> = trust_roots
+        .iter()
+        .filter_map(|d| Certificate::from_der(d).ok())
+        .collect();
+    if root_certs.is_empty() {
+        return false;
+    }
+    let inter_certs: Vec<Certificate> = intermediates
+        .iter()
+        .filter_map(|d| Certificate::from_der(d).ok())
+        .collect();
+    check_trust_chain(&leaf, &inter_certs, &root_certs, &[]) == TrustStatus::TrustedByAnchor
+}
+
+/// Cryptographically check whether `cert_der` is a valid self-signed X.509 certificate.
+pub fn verify_cert_self_signed(cert_der: &[u8]) -> bool {
+    let Ok(cert) = Certificate::from_der(cert_der) else {
+        return false;
+    };
+    verify_cert_issued_by(&cert, &cert)
+}
+
+/// Cryptographically check whether `crl_der` is genuinely signed by any
+/// certificate in `issuer_ders` (SM2-with-SM3 or RSA PKCS#1 v1.5).
+pub fn verify_crl_signed_by_any(crl_der: &[u8], issuer_ders: &[Vec<u8>]) -> bool {
+    let Ok(crl) = CertificateList::from_der(crl_der) else {
+        return false;
+    };
+    issuer_ders.iter().any(|issuer_der| {
+        Certificate::from_der(issuer_der)
+            .map(|issuer| verify_crl_issued_by(&crl, &issuer))
+            .unwrap_or(false)
+    })
+}
+
+/// Verify signatures with full control over container limits, trusted CA anchors, and CRLs.
 pub fn verify_with_options(
     ofd_bytes: Vec<u8>,
     signatures: &[Signature],
@@ -274,6 +661,11 @@ pub fn verify_with_options(
         .iter()
         .filter_map(|der| Certificate::from_der(der).ok())
         .collect();
+    let crls: Vec<CertificateList> = options
+        .crls
+        .iter()
+        .filter_map(|der| CertificateList::from_der(der).ok())
+        .collect();
     let all_entries: Vec<String> = container
         .entry_names()
         .into_iter()
@@ -281,7 +673,7 @@ pub fn verify_with_options(
         .collect();
     Ok(signatures
         .iter()
-        .map(|signature| verify_one(&mut container, signature, &anchors, &all_entries))
+        .map(|signature| verify_one(&mut container, signature, &anchors, &crls, &all_entries))
         .collect())
 }
 
@@ -289,6 +681,7 @@ fn verify_one(
     c: &mut Container,
     sig: &Signature,
     trust_anchors: &[Certificate],
+    crls: &[CertificateList],
     all_entries: &[String],
 ) -> SignatureReport {
     // Layer 1: protected file digests (GB/T 33190 §18.2.2).
@@ -343,8 +736,8 @@ fn verify_one(
         .collect();
     uncovered_files.sort();
 
-    // Layers 2–4: Signature.xml hash binding, SM2 math verification, certificate info.
-    let crypto_layer = verify_crypto_layer(c, sig, trust_anchors);
+    // Layers 2–4: Signature.xml hash binding, SM2/RSA math verification, certificate info.
+    let crypto_layer = verify_crypto_layer(c, sig, trust_anchors, crls);
 
     SignatureReport {
         id: sig.id.clone(),
@@ -403,6 +796,7 @@ fn verify_crypto_layer(
     c: &mut Container,
     sig: &Signature,
     trust_anchors: &[Certificate],
+    crls: &[CertificateList],
 ) -> CryptoLayerOutcome {
     let signed_value_path = sig
         .signed_value_loc
@@ -436,7 +830,7 @@ fn verify_crypto_layer(
         });
 
         let (signer_cert, trust_status, cert_parsed) =
-            parse_and_check_cert(&ses.signer_cert_der, &[], trust_anchors);
+            parse_and_check_cert(&ses.signer_cert_der, &[], trust_anchors, crls);
 
         let crypto_status = if data_hash_ok != Some(true) {
             CryptoStatus::DataHashMismatch
@@ -449,7 +843,7 @@ fn verify_crypto_layer(
         let (seal_info, seal_crypto_status, seal_cert_authorized) = match ses.eseal {
             Some(ref seal) => {
                 let (maker_cert_info, _, maker_cert_parsed) = match seal.maker_cert_der.as_deref() {
-                    Some(der) => parse_and_check_cert(der, &[], trust_anchors),
+                    Some(der) => parse_and_check_cert(der, &[], trust_anchors, crls),
                     None => (None, TrustStatus::NoCertificate, None),
                 };
                 let mut seal_status =
@@ -522,7 +916,9 @@ fn verify_crypto_layer(
     // 2. Try GM/T 0010 / RFC 5652 CMS SignedData.
     if let Some(cms) = decode_cms_signed_data(&sv_bytes) {
         let data_hash_ok = match (cms.message_digest.as_deref(), sig_xml_bytes.as_deref()) {
-            (Some(md), Some(xml)) => Some(matches_signature_xml_hash(md, &cms.digest_alg_oid, xml)),
+            (Some(md), Some(xml)) => {
+                Some(matches_cms_signature_xml_hash(md, &cms.digest_alg_oid, xml))
+            }
             _ => None,
         };
 
@@ -533,7 +929,7 @@ fn verify_crypto_layer(
             .collect();
         let cert_der = select_cms_signer_cert(&cms.certificates, cms.signer_id.as_ref());
         let (signer_cert, trust_status, cert_parsed) = match cert_der {
-            Some(der) => parse_and_check_cert(der, &bundle_certs, trust_anchors),
+            Some(der) => parse_and_check_cert(der, &bundle_certs, trust_anchors, crls),
             None => (None, TrustStatus::NoCertificate, None),
         };
 
@@ -555,8 +951,7 @@ fn verify_crypto_layer(
                 .or(sig_xml_bytes.as_deref());
             match message_to_verify {
                 Some(msg) => {
-                    // Combine digest + sign OIDs if sign_alg_oid is bare SM2 (`1.2.156.10197.1.301`
-                    // or GM/T 0006 `1.2.156.10197.1.301.1` SM2-1 digital signature).
+                    // Combine digest + sign OIDs if sign_alg_oid is bare SM2 or bare rsaEncryption.
                     let effective_alg = if cms.sign_alg_oid == OID_SM2_CURVE
                         || cms.sign_alg_oid == OID_SM2_SIGN
                         || cms.sign_alg_oid == OID_EC_PUBLIC_KEY
@@ -565,6 +960,17 @@ fn verify_crypto_layer(
                             OID_SM3_WITH_SM2
                         } else {
                             &cms.sign_alg_oid
+                        }
+                    } else if cms.sign_alg_oid == OID_RSA_ENCRYPTION {
+                        match resolve_method(&cms.digest_alg_oid) {
+                            Method::Sha256 => OID_SHA256_WITH_RSA,
+                            Method::Sha1 => OID_SHA1_WITH_RSA,
+                            Method::Md5 => OID_MD5_WITH_RSA,
+                            _ => match cms.digest_alg_oid.trim() {
+                                "2.16.840.1.101.3.4.2.2" => OID_SHA384_WITH_RSA,
+                                "2.16.840.1.101.3.4.2.3" => OID_SHA512_WITH_RSA,
+                                _ => &cms.sign_alg_oid,
+                            },
                         }
                     } else {
                         &cms.sign_alg_oid
@@ -690,6 +1096,31 @@ fn matches_signature_xml_hash(expected: &[u8], alg_oid: &str, xml_bytes: &[u8]) 
     expected == actual.as_slice()
 }
 
+/// Verify CMS `SignedAttrs.messageDigest` binding to `Signature.xml`.
+///
+/// Per RFC 5652 §5.3 and GB/T 33190-2016 §18.2.1, Chinese OFD CMS producers
+/// either pass raw `Signature.xml` as detached `eContent` (`H(Signature.xml)`),
+/// or first hash `Signature.xml` per §18.2.1 and pass that digest as detached
+/// `eContent` (`H(H(Signature.xml))`, used by AISINO / China Tax / CAAC invoices).
+fn matches_cms_signature_xml_hash(expected: &[u8], alg_oid: &str, xml_bytes: &[u8]) -> bool {
+    if matches_signature_xml_hash(expected, alg_oid, xml_bytes) {
+        return true;
+    }
+    let first_digest =
+        if alg_oid == OID_SM3_WITH_SM2 || matches!(resolve_method(alg_oid), Method::Sm3) {
+            sm3::Sm3::digest(xml_bytes).to_vec()
+        } else if let Some(d) = digest(alg_oid, xml_bytes) {
+            d
+        } else {
+            let sm3_first = sm3::Sm3::digest(xml_bytes).to_vec();
+            if expected == sm3::Sm3::digest(&sm3_first).as_slice() {
+                return true;
+            }
+            sha2::Sha256::digest(xml_bytes).to_vec()
+        };
+    matches_signature_xml_hash(expected, alg_oid, &first_digest)
+}
+
 fn verify_signature_with_cert(
     cert: &Certificate,
     alg_oid: &str,
@@ -715,9 +1146,343 @@ fn verify_signature_with_cert(
         } else {
             CryptoStatus::SignatureInvalid
         }
+    } else if let Some(hash_kind) = rsa_pkcs1_hash_for_oid(alg_oid) {
+        verify_rsa_pkcs1_v15_with_cert(cert, hash_kind, message, sig_bytes)
     } else {
         CryptoStatus::UnsupportedAlgorithm(alg_oid.to_string())
     }
+}
+
+#[derive(Clone, Copy)]
+enum RsaHashKind {
+    Md5,
+    Sha1,
+    Sha256,
+    Sha384,
+    Sha512,
+}
+
+fn rsa_pkcs1_hash_for_oid(oid: &str) -> Option<RsaHashKind> {
+    match oid.trim() {
+        OID_MD5_WITH_RSA => Some(RsaHashKind::Md5),
+        OID_SHA1_WITH_RSA => Some(RsaHashKind::Sha1),
+        OID_SHA256_WITH_RSA => Some(RsaHashKind::Sha256),
+        OID_SHA384_WITH_RSA => Some(RsaHashKind::Sha384),
+        OID_SHA512_WITH_RSA => Some(RsaHashKind::Sha512),
+        _ => None,
+    }
+}
+
+/// Pure-Rust RFC 8017 §8.2.2 RSASSA-PKCS1-v1_5 public-key signature
+/// verification (modulus 512..=8192 bits, zero private-key exposure).
+fn verify_rsa_pkcs1_v15_with_cert(
+    cert: &Certificate,
+    hash_kind: RsaHashKind,
+    message: &[u8],
+    sig_bytes: &[u8],
+) -> CryptoStatus {
+    let spki = &cert.tbs_certificate.subject_public_key_info;
+    let Some((n_be, e_be)) = parse_rsa_public_key_der(spki.subject_public_key.raw_bytes()) else {
+        return CryptoStatus::MalformedSignedValue(
+            "certificate does not contain a valid RSA public key".into(),
+        );
+    };
+    let k = n_be.len();
+    // Accept 512..=8192 bit RSA keys; require odd modulus and odd e >= 3.
+    if !(64..=1024).contains(&k)
+        || n_be[k - 1] & 1 == 0
+        || e_be.is_empty()
+        || e_be.len() > k
+        || e_be[e_be.len() - 1] & 1 == 0
+        || (e_be.len() == 1 && e_be[0] < 3)
+    {
+        return CryptoStatus::MalformedSignedValue("unsupported RSA key parameters".into());
+    }
+    if sig_bytes.is_empty() || sig_bytes.len() > k {
+        return CryptoStatus::SignatureInvalid;
+    }
+    // Check s < n numerically.
+    let mut s_padded = vec![0u8; k];
+    s_padded[k - sig_bytes.len()..].copy_from_slice(sig_bytes);
+    if s_padded.as_slice() >= n_be {
+        return CryptoStatus::SignatureInvalid;
+    }
+
+    let Some(em) = rsa_mod_pow_be(&s_padded, e_be, n_be) else {
+        return CryptoStatus::SignatureInvalid;
+    };
+    if verify_emsa_pkcs1_v15(&em, hash_kind, message) {
+        CryptoStatus::Verified
+    } else {
+        CryptoStatus::SignatureInvalid
+    }
+}
+
+/// Parse DER `RSAPublicKey ::= SEQUENCE { modulus INTEGER, publicExponent INTEGER }`
+/// returning big-endian unsigned byte slices with leading zero padding stripped.
+fn parse_rsa_public_key_der(der: &[u8]) -> Option<(&[u8], &[u8])> {
+    fn read_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+        if input.len() < 2 {
+            return None;
+        }
+        let tag = input[0];
+        let b = input[1];
+        let (len, hdr) = if b < 0x80 {
+            (b as usize, 2)
+        } else {
+            let n = (b & 0x7f) as usize;
+            if n == 0 || n > 4 || input.len() < 2 + n {
+                return None;
+            }
+            let mut l = 0usize;
+            for &x in &input[2..2 + n] {
+                l = (l << 8) | (x as usize);
+            }
+            (l, 2 + n)
+        };
+        let end = hdr.checked_add(len)?;
+        if end > input.len() {
+            return None;
+        }
+        Some((tag, &input[hdr..end], &input[end..]))
+    }
+
+    let (seq_tag, seq_body, _) = read_tlv(der)?;
+    if seq_tag != 0x30 {
+        return None;
+    }
+    let (n_tag, n_raw, rest) = read_tlv(seq_body)?;
+    let (e_tag, e_raw, _) = read_tlv(rest)?;
+    if n_tag != 0x02 || e_tag != 0x02 || n_raw.is_empty() || e_raw.is_empty() {
+        return None;
+    }
+    // Negative ASN.1 INTEGER is invalid for RSA modulus/exponent.
+    if n_raw[0] & 0x80 != 0 || e_raw[0] & 0x80 != 0 {
+        return None;
+    }
+    fn strip(mut b: &[u8]) -> &[u8] {
+        while b.len() > 1 && b[0] == 0 {
+            b = &b[1..];
+        }
+        b
+    }
+    Some((strip(n_raw), strip(e_raw)))
+}
+
+/// Verify EMSA-PKCS1-v1_5 padding (`00 01 FF..FF 00 || DigestInfo`) per RFC 8017 §9.2.
+fn verify_emsa_pkcs1_v15(em: &[u8], hash_kind: RsaHashKind, message: &[u8]) -> bool {
+    if em.len() < 11 || em[0] != 0x00 || em[1] != 0x01 {
+        return false;
+    }
+    let mut ps_end = 2;
+    while ps_end < em.len() && em[ps_end] == 0xff {
+        ps_end += 1;
+    }
+    // At least 8 bytes of 0xFF padding followed by 0x00 separator.
+    if ps_end - 2 < 8 || ps_end >= em.len() || em[ps_end] != 0x00 {
+        return false;
+    }
+    let digest_info = &em[ps_end + 1..];
+
+    let (prefixes, digest_bytes): (&[&[u8]], Vec<u8>) = match hash_kind {
+        RsaHashKind::Md5 => (
+            &[
+                &[
+                    0x30, 0x20, 0x30, 0x0c, 0x06, 0x08, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x02,
+                    0x05, 0x05, 0x00, 0x04, 0x10,
+                ],
+                &[
+                    0x30, 0x1e, 0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x02,
+                    0x05, 0x04, 0x10,
+                ],
+            ],
+            md5::Md5::digest(message).to_vec(),
+        ),
+        RsaHashKind::Sha1 => (
+            &[
+                &[
+                    0x30, 0x21, 0x30, 0x09, 0x06, 0x05, 0x2b, 0x0e, 0x03, 0x02, 0x1a, 0x05, 0x00,
+                    0x04, 0x14,
+                ],
+                &[
+                    0x30, 0x1f, 0x30, 0x07, 0x06, 0x05, 0x2b, 0x0e, 0x03, 0x02, 0x1a, 0x04, 0x14,
+                ],
+            ],
+            sha1::Sha1::digest(message).to_vec(),
+        ),
+        RsaHashKind::Sha256 => (
+            &[
+                &[
+                    0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04,
+                    0x02, 0x01, 0x05, 0x00, 0x04, 0x20,
+                ],
+                &[
+                    0x30, 0x2f, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04,
+                    0x02, 0x01, 0x04, 0x20,
+                ],
+            ],
+            sha2::Sha256::digest(message).to_vec(),
+        ),
+        RsaHashKind::Sha384 => (
+            &[
+                &[
+                    0x30, 0x41, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04,
+                    0x02, 0x02, 0x05, 0x00, 0x04, 0x30,
+                ],
+                &[
+                    0x30, 0x3f, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04,
+                    0x02, 0x02, 0x04, 0x30,
+                ],
+            ],
+            sha2::Sha384::digest(message).to_vec(),
+        ),
+        RsaHashKind::Sha512 => (
+            &[
+                &[
+                    0x30, 0x51, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04,
+                    0x02, 0x03, 0x05, 0x00, 0x04, 0x40,
+                ],
+                &[
+                    0x30, 0x4f, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04,
+                    0x02, 0x03, 0x04, 0x40,
+                ],
+            ],
+            sha2::Sha512::digest(message).to_vec(),
+        ),
+    };
+
+    prefixes.iter().any(|prefix| {
+        digest_info.len() == prefix.len() + digest_bytes.len()
+            && &digest_info[..prefix.len()] == *prefix
+            && &digest_info[prefix.len()..] == digest_bytes.as_slice()
+    })
+}
+
+/// Compute `base^exp mod modulus` for big-endian unsigned byte slices using
+/// CIOS Montgomery multiplication (`modulus` must be odd and `base < modulus`).
+/// Returns the result padded to `modulus.len()` big-endian bytes.
+fn rsa_mod_pow_be(base_be: &[u8], exp_be: &[u8], mod_be: &[u8]) -> Option<Vec<u8>> {
+    let k = mod_be.len();
+    let limbs = k.div_ceil(4);
+    let n = be_bytes_to_limbs(mod_be, limbs);
+    if n[0] & 1 == 0 {
+        return None;
+    }
+    let s = be_bytes_to_limbs(base_be, limbs);
+
+    // n0_inv = -n[0]^{-1} mod 2^32 (Newton-Raphson).
+    let n0 = n[0];
+    let mut inv = 1u32;
+    for _ in 0..5 {
+        inv = inv.wrapping_mul(2u32.wrapping_sub(n0.wrapping_mul(inv)));
+    }
+    let n0_inv = inv.wrapping_neg();
+
+    // Compute R^2 mod n where R = 2^(32 * limbs) via repeated doubling mod n.
+    let mut r2 = vec![0u32; limbs];
+    r2[0] = 1;
+    for _ in 0..(limbs * 64) {
+        let mut carry = 0u64;
+        for limb in &mut r2 {
+            let v = (u64::from(*limb) << 1) | carry;
+            *limb = v as u32;
+            carry = v >> 32;
+        }
+        if carry != 0 || limbs_ge(&r2, &n) {
+            limbs_sub_assign(&mut r2, &n);
+        }
+    }
+
+    let mut base_m = mont_mul(&s, &r2, &n, n0_inv);
+    let mut one = vec![0u32; limbs];
+    one[0] = 1;
+    let mut acc_m = mont_mul(&one, &r2, &n, n0_inv);
+
+    // Binary right-to-left modular exponentiation over exp_be bits.
+    for &byte in exp_be.iter().rev() {
+        for bit in 0..8 {
+            if (byte >> bit) & 1 == 1 {
+                acc_m = mont_mul(&acc_m, &base_m, &n, n0_inv);
+            }
+            base_m = mont_mul(&base_m, &base_m, &n, n0_inv);
+        }
+    }
+    let res = mont_mul(&acc_m, &one, &n, n0_inv);
+    Some(limbs_to_be_bytes(&res, k))
+}
+
+fn be_bytes_to_limbs(bytes: &[u8], limbs: usize) -> Vec<u32> {
+    let mut out = vec![0u32; limbs];
+    for (i, &b) in bytes.iter().rev().enumerate() {
+        out[i / 4] |= u32::from(b) << ((i % 4) * 8);
+    }
+    out
+}
+
+fn limbs_to_be_bytes(limbs: &[u32], len: usize) -> Vec<u8> {
+    let mut out = vec![0u8; len];
+    for (i, byte) in out.iter_mut().rev().enumerate() {
+        let limb = limbs.get(i / 4).copied().unwrap_or(0);
+        *byte = ((limb >> ((i % 4) * 8)) & 0xff) as u8;
+    }
+    out
+}
+
+fn limbs_ge(a: &[u32], b: &[u32]) -> bool {
+    for (&x, &y) in a.iter().rev().zip(b.iter().rev()) {
+        if x != y {
+            return x > y;
+        }
+    }
+    true
+}
+
+fn limbs_sub_assign(a: &mut [u32], b: &[u32]) {
+    let mut borrow = 0i64;
+    for (x, &y) in a.iter_mut().zip(b.iter()) {
+        let diff = i64::from(*x) - i64::from(y) - borrow;
+        if diff < 0 {
+            *x = (diff + (1i64 << 32)) as u32;
+            borrow = 1;
+        } else {
+            *x = diff as u32;
+            borrow = 0;
+        }
+    }
+}
+
+/// CIOS Montgomery multiplication: returns `(a * b * R^{-1}) mod n`.
+fn mont_mul(a: &[u32], b: &[u32], n: &[u32], n0_inv: u32) -> Vec<u32> {
+    let l = n.len();
+    let mut t = vec![0u32; l + 2];
+    for &ai in a {
+        let mut c = 0u64;
+        for j in 0..l {
+            let sum = u64::from(t[j]) + u64::from(ai) * u64::from(b[j]) + c;
+            t[j] = sum as u32;
+            c = sum >> 32;
+        }
+        let sum = u64::from(t[l]) + c;
+        t[l] = sum as u32;
+        t[l + 1] = (sum >> 32) as u32;
+
+        let m = t[0].wrapping_mul(n0_inv);
+        let mut c = (u64::from(t[0]) + u64::from(m) * u64::from(n[0])) >> 32;
+        for j in 1..l {
+            let sum = u64::from(t[j]) + u64::from(m) * u64::from(n[j]) + c;
+            t[j - 1] = sum as u32;
+            c = sum >> 32;
+        }
+        let sum = u64::from(t[l]) + c;
+        t[l - 1] = sum as u32;
+        t[l] = t[l + 1].wrapping_add((sum >> 32) as u32);
+        t[l + 1] = 0;
+    }
+    if t[l] != 0 || limbs_ge(&t[..l], n) {
+        limbs_sub_assign(&mut t[..l], n);
+    }
+    t.truncate(l);
+    t
 }
 
 fn check_seal_cert_authorized(signer_cert_der: &[u8], seal: &crate::ses::SesSeal) -> Option<bool> {
@@ -839,33 +1604,117 @@ fn verify_cert_issued_by(child: &Certificate, issuer: &Certificate) -> bool {
     verify_signature_with_cert(issuer, &sig_oid, &tbs_der, sig_bytes) == CryptoStatus::Verified
 }
 
+fn normalize_serial(bytes: &[u8]) -> &[u8] {
+    let mut s = bytes;
+    while s.len() > 1 && s[0] == 0 {
+        s = &s[1..];
+    }
+    s
+}
+
+fn verify_crl_issued_by(crl: &CertificateList, issuer: &Certificate) -> bool {
+    if crl.tbs_cert_list.issuer != issuer.tbs_certificate.subject {
+        return false;
+    }
+    let Ok(tbs_der) = crl.tbs_cert_list.to_der() else {
+        return false;
+    };
+    let sig_oid = crl.signature_algorithm.oid.to_string();
+    let sig_bytes = crl.signature.raw_bytes();
+    verify_signature_with_cert(issuer, &sig_oid, &tbs_der, sig_bytes) == CryptoStatus::Verified
+}
+
+/// Check whether `cert` is listed as revoked in any CRL cryptographically
+/// signed by `issuer` (RFC 5280 §5).
+fn find_revocation_in_crls(
+    cert: &Certificate,
+    issuer: &Certificate,
+    crls: &[CertificateList],
+) -> Option<String> {
+    if crls.is_empty() {
+        return None;
+    }
+    let target_serial = normalize_serial(cert.tbs_certificate.serial_number.as_bytes());
+    for crl in crls {
+        if !verify_crl_issued_by(crl, issuer) {
+            continue;
+        }
+        let Some(entries) = &crl.tbs_cert_list.revoked_certificates else {
+            continue;
+        };
+        if let Some(revoked) = entries
+            .iter()
+            .find(|e| normalize_serial(e.serial_number.as_bytes()) == target_serial)
+        {
+            let serial_hex = target_serial
+                .iter()
+                .map(|b| format!("{b:02X}"))
+                .collect::<Vec<_>>()
+                .join(":");
+            let subject = find_rdn_attr(&cert.tbs_certificate.subject, OID_CN)
+                .or_else(|| find_rdn_attr(&cert.tbs_certificate.subject, OID_O))
+                .unwrap_or_else(|| serial_hex.clone());
+            return Some(format!(
+                "证书 {subject} (序列号 {serial_hex}) 已于 {} 被吊销",
+                revoked.revocation_date
+            ));
+        }
+    }
+    None
+}
+
 /// Walk up to 8 levels of X.509 issuer certificates (from CMS intermediates
 /// and caller-supplied trust anchors) to verify whether `leaf` chains to any
-/// caller-supplied trust anchor.
+/// caller-supplied trust anchor and is not revoked by any verified CRL.
 fn check_trust_chain(
     leaf: &Certificate,
     intermediates: &[Certificate],
     trust_anchors: &[Certificate],
-) -> bool {
+    crls: &[CertificateList],
+) -> TrustStatus {
     const MAX_CHAIN_DEPTH: usize = 8;
     if trust_anchors.is_empty() {
-        return false;
+        return TrustStatus::UntrustedNoAnchor;
     }
     let mut visited: Vec<&Certificate> = Vec::with_capacity(MAX_CHAIN_DEPTH + 1);
     let mut current = leaf;
     for _ in 0..MAX_CHAIN_DEPTH {
+        // Even if `current` itself is pinned directly in `trust_anchors` (e.g. an
+        // operating CA cert), check whether a parent CA in our pool issued & revoked it.
         if trust_anchors.iter().any(|anchor| anchor == current) {
-            return true;
+            if !crls.is_empty() {
+                for parent in intermediates.iter().chain(trust_anchors.iter()) {
+                    if parent != current && verify_cert_issued_by(current, parent) {
+                        if let Some(reason) = find_revocation_in_crls(current, parent, crls) {
+                            return TrustStatus::CertRevoked(reason);
+                        }
+                    }
+                }
+            }
+            return TrustStatus::TrustedByAnchor;
         }
-        if trust_anchors
+        if let Some(anchor) = trust_anchors
             .iter()
-            .any(|anchor| verify_cert_issued_by(current, anchor))
+            .find(|anchor| verify_cert_issued_by(current, anchor))
         {
-            return true;
+            if let Some(reason) = find_revocation_in_crls(current, anchor, crls) {
+                return TrustStatus::CertRevoked(reason);
+            }
+            // Also check if this issuing anchor itself was revoked by a higher root CA.
+            if !crls.is_empty() {
+                for parent in intermediates.iter().chain(trust_anchors.iter()) {
+                    if parent != anchor && verify_cert_issued_by(anchor, parent) {
+                        if let Some(reason) = find_revocation_in_crls(anchor, parent, crls) {
+                            return TrustStatus::CertRevoked(reason);
+                        }
+                    }
+                }
+            }
+            return TrustStatus::TrustedByAnchor;
         }
         if current.tbs_certificate.subject == current.tbs_certificate.issuer {
             // Self-signed certificate not in trust_anchors.
-            return false;
+            return TrustStatus::UntrustedNoAnchor;
         }
         visited.push(current);
         let next = intermediates
@@ -873,17 +1722,23 @@ fn check_trust_chain(
             .chain(trust_anchors.iter())
             .find(|cand| !visited.contains(cand) && verify_cert_issued_by(current, cand));
         match next {
-            Some(issuer) => current = issuer,
-            None => return false,
+            Some(issuer) => {
+                if let Some(reason) = find_revocation_in_crls(current, issuer, crls) {
+                    return TrustStatus::CertRevoked(reason);
+                }
+                current = issuer;
+            }
+            None => return TrustStatus::UntrustedNoAnchor,
         }
     }
-    false
+    TrustStatus::UntrustedNoAnchor
 }
 
 fn parse_and_check_cert(
     der: &[u8],
     intermediates: &[Certificate],
     trust_anchors: &[Certificate],
+    crls: &[CertificateList],
 ) -> (Option<CertificateInfo>, TrustStatus, Option<Certificate>) {
     let cert = match Certificate::from_der(der) {
         Ok(c) => c,
@@ -935,6 +1790,12 @@ fn parse_and_check_cert(
         pk_oid
     };
     let self_signed = cert.tbs_certificate.subject == cert.tbs_certificate.issuer;
+    let sha256_fingerprint = sha2::Sha256::digest(der)
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect::<Vec<_>>()
+        .join(":");
+    let is_ca = cert_is_ca(&cert);
 
     let info = CertificateInfo {
         subject_cn,
@@ -947,26 +1808,75 @@ fn parse_and_check_cert(
         not_after,
         public_key_alg,
         self_signed,
+        sha256_fingerprint,
+        is_ca,
     };
 
-    // Check against caller-supplied trust anchors, walking any intermediate CAs
-    // bundled in the signature or supplied in `trust_anchors` (pure Rust, no OS I/O).
-    let trusted = check_trust_chain(&cert, intermediates, trust_anchors);
-
-    let trust_status = if trusted {
-        TrustStatus::TrustedByAnchor
-    } else {
-        TrustStatus::UntrustedNoAnchor
-    };
+    // Check against caller-supplied trust anchors and CRLs, walking any intermediate
+    // CAs bundled in the signature or supplied in `trust_anchors` (pure Rust, no OS I/O).
+    let trust_status = check_trust_chain(&cert, intermediates, trust_anchors, crls);
 
     (Some(info), trust_status, Some(cert))
+}
+
+fn cert_is_ca(cert: &Certificate) -> bool {
+    cert.tbs_certificate
+        .extensions
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .any(|ext| {
+            if ext.extn_id.to_string() != "2.5.29.19" {
+                return false;
+            }
+            // BasicConstraints ::= SEQUENCE { cA BOOLEAN DEFAULT FALSE, ... }
+            let raw = ext.extn_value.as_bytes();
+            // DER: 30 <len> 01 01 FF (BOOLEAN TRUE)
+            raw.len() >= 5 && raw[0] == 0x30 && raw[2] == 0x01 && raw[3] == 0x01 && raw[4] != 0
+        })
+}
+
+/// Decode an X.509 RDN AttributeValue, supporting UTF-8 / PrintableString /
+/// IA5String, ASN.1 `BMPString` (UTF-16BE, tag `0x1E` — used by China Tax
+/// `taxca.p7b`), and `UniversalString` (UTF-32BE, tag `0x1C`).
+fn decode_asn1_string(value: &der::Any) -> Option<String> {
+    let raw = value.value();
+    match u8::from(value.tag()) {
+        // ASN.1 BMPString (UTF-16BE)
+        0x1e => {
+            if !raw.len().is_multiple_of(2) {
+                return None;
+            }
+            let units: Vec<u16> = raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u16::from_be_bytes(*pair))
+                .collect();
+            char::decode_utf16(units)
+                .collect::<std::result::Result<String, _>>()
+                .ok()
+        }
+        // ASN.1 UniversalString (UTF-32BE)
+        0x1c => {
+            if !raw.len().is_multiple_of(4) {
+                return None;
+            }
+            raw.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|quad| char::from_u32(u32::from_be_bytes(*quad)))
+                .collect()
+        }
+        _ => std::str::from_utf8(raw).ok().map(str::to_string),
+    }
 }
 
 fn find_rdn_attr(name: &x509_cert::name::Name, target_oid: &str) -> Option<String> {
     for rdn in &name.0 {
         for atv in rdn.0.iter() {
             if atv.oid.to_string() == target_oid {
-                if let Ok(s) = std::str::from_utf8(atv.value.value()) {
+                if let Some(s) = decode_asn1_string(&atv.value) {
                     let trimmed = s.trim();
                     if !trimmed.is_empty() {
                         return Some(trimmed.to_string());
@@ -1262,6 +2172,8 @@ mod tests {
             not_after: "2026-01-01T00:00:00Z".into(),
             public_key_alg: "SM2".into(),
             self_signed: false,
+            sha256_fingerprint: "00".into(),
+            is_ca: false,
         };
         let seal = SealMetadata {
             version: Some(4),
@@ -1328,6 +2240,238 @@ mod tests {
             parse_trust_anchors_pem_or_der(&ses.signer_cert_der).len(),
             1
         );
+        // Bare Base64 without PEM header/footer (format used by rootca.gov.cn .cer files).
+        assert_eq!(parse_trust_anchors_pem_or_der(b64.as_bytes()).len(), 1);
+    }
+
+    #[test]
+    fn pkcs7_p7b_bundle_and_rsa_pkcs1_v15_chain_verify() {
+        // Self-contained 1024-bit RSA test chain (.p7b DER):
+        //   [0] SubCA signed by RootCA with sha1WithRSAEncryption
+        //   [1] RootCA self-signed with sha256WithRSAEncryption
+        const TEST_CHAIN_P7B_B64: &str = "\
+MIIEQwYJKoZIhvcNAQcCoIIENDCCBDACAQExADALBgkqhkiG9w0BBwGgggQYMIIB\
++TCCAWKgAwIBAgIUKr+vRpUxGQuFbc6h6ZcUG1rhbL0wDQYJKoZIhvcNAQEFBQAw\
+LjEaMBgGA1UEAwwRT0ZEIFRlc3QgUlNBIFJvb3QxEDAOBgNVBAoMB1Rlc3RPcmcw\
+HhcNMjYxMjA4MDYwMDUyWhcNMzYxMjA1MDYwMDUyWjAvMRswGQYDVQQDDBJPRkQg\
+VGVzdCBSU0EgU3ViQ0ExEDAOBgNVBAoMB1Rlc3RPcmcwgZ8wDQYJKoZIhvcNAQEB\
+BQADgY0AMIGJAoGBANHJHJVqPUDml9mFsFgTa49UU6W7L0ozxGmp3VzMdEv8Z2Nf\
+PSS20TvEgvhfTprfDVA4gKS4YygJHq3AgYq9pK0ZCY/R2v3rvd6sSHJ/Nq4Tzh3J\
+Yj9OCKZnqR8prL8AWX/qfcnNxAZvRdmICTBiuZTYbiEy1SuuhiBPjPBHJmg7AgMB\
+AAGjEzARMA8GA1UdEwEB/wQFMAMBAf8wDQYJKoZIhvcNAQEFBQADgYEANuPskCes\
+sUnOhB0PygzSmYpPnRgRuMFoCLZLDkLwvJSEnA1V4xBcdgEy/Ju7lmW+V7hYxV7o\
+XU/r/QIUEW6YjzIrvoCkXwSEVUchBNU4HoBwGeUnhOgh+4iJvp7azEzeVEp0wQaW\
+FE/KMTJEUmlSHqIm0dyNaLny8iPyHRZ3WrUwggIXMIIBgKADAgECAhQPbxeYDzed\
+A5rGfGOL4A8a0m+bUzANBgkqhkiG9w0BAQsFADAuMRowGAYDVQQDDBFPRkQgVGVz\
+dCBSU0EgUm9vdDEQMA4GA1UECgwHVGVzdE9yZzAeFw0yNjEyMDgwNjAwNTJaFw0z\
+NjEyMDUwNjAwNTJaMC4xGjAYBgNVBAMMEU9GRCBUZXN0IFJTQSBSb290MRAwDgYD\
+VQQKDAdUZXN0T3JnMIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDTPWu16FUW\
+rciHnBx+0UVhm0L6CzjtV/10OBwkYyI3cNunQen0N1PdUMUY4wNr+AqZBUvn98tZ\
+6DObS9ejptHgdSQS23F6u4VmdNMp+w9aMay0iP0g5JxXWHxbF3TrVqSdkdVryHmx\
+irESPz5JUYi1jo5hCktyRd/3Ve1aOvR8ZQIDAQABozIwMDAdBgNVHQ4EFgQU2tOa\
+CZnXByJw++PGu580q4AFMjwwDwYDVR0TAQH/BAUwAwEB/zANBgkqhkiG9w0BAQsF\
+AAOBgQCTwUUsaDh174IKrPLozhlpsf6H9k5unoQ5YYAIAPmfBMvASXnowb/ougr1\
+o7fMYdHTgtH3CHTMF7YXAUzp4eqFAST/htKcMeUXNQdk8zHAAaS08EdzRVVUO3bV\
+0e6TqShbY7AJQCiHTWKNNMoPC4YoyLafTQ7Iu8RdIsnPWNvMsTEA";
+
+        let p7b_der = base64::engine::general_purpose::STANDARD
+            .decode(TEST_CHAIN_P7B_B64)
+            .unwrap();
+        let ders = parse_trust_anchors_pem_or_der(&p7b_der);
+        assert_eq!(ders.len(), 2, "must unpack both certificates from .p7b");
+
+        // Also test PEM PKCS7 header wrapping.
+        let p7b_pem = format!("-----BEGIN PKCS7-----\n{TEST_CHAIN_P7B_B64}\n-----END PKCS7-----\n");
+        assert_eq!(parse_trust_anchors_pem_or_der(p7b_pem.as_bytes()).len(), 2);
+
+        let sub_info = inspect_certificate_der(&ders[0]).unwrap();
+        let root_info = inspect_certificate_der(&ders[1]).unwrap();
+        assert_eq!(sub_info.subject_cn.as_deref(), Some("OFD Test RSA SubCA"));
+        assert_eq!(root_info.subject_cn.as_deref(), Some("OFD Test RSA Root"));
+        assert!(sub_info.is_ca);
+        assert!(root_info.is_ca);
+        assert!(root_info.self_signed);
+        assert_eq!(root_info.public_key_alg, "RSA");
+
+        // Verify SHA-256 self-signature on RootCA and SHA-1 signature on SubCA -> RootCA!
+        let sub_cert = Certificate::from_der(&ders[0]).unwrap();
+        let root_cert = Certificate::from_der(&ders[1]).unwrap();
+        assert!(verify_cert_issued_by(&root_cert, &root_cert));
+        assert!(verify_cert_issued_by(&sub_cert, &root_cert));
+        assert!(!verify_cert_issued_by(&root_cert, &sub_cert));
+
+        // Verify trust chain resolution via parse_and_check_cert:
+        let (_, status, _) = parse_and_check_cert(&ders[0], &[], &[root_cert], &[]);
+        assert_eq!(status, TrustStatus::TrustedByAnchor);
+    }
+
+    #[test]
+    fn bmp_string_rdn_decodes_chinese_utf16be() {
+        // "国家税务总局" encoded as ASN.1 BMPString (tag 0x1E, UTF-16BE).
+        let text = "国家税务总局";
+        let mut payload = Vec::new();
+        for unit in text.encode_utf16() {
+            payload.extend_from_slice(&unit.to_be_bytes());
+        }
+        let mut tlv = vec![0x1e, payload.len() as u8];
+        tlv.extend_from_slice(&payload);
+        let any = der::Any::from_der(&tlv).unwrap();
+        assert_eq!(decode_asn1_string(&any).as_deref(), Some("国家税务总局"));
+    }
+
+    #[test]
+    fn crl_revocation_detects_revoked_cert_and_ignores_forged_crl() {
+        // Self-contained 1024-bit RSA test root, revoked leaf (serial 10:01), and signed X.509 CRL.
+        const ROOT_DER_B64: &str = "\
+MIICFzCCAYCgAwIBAgIUFqdcgXFJv8pq8lFl0p624nLYzr0wDQYJKoZIhvcNAQEL\
+BQAwLjEaMBgGA1UEAwwRT0ZEIENSTCBUZXN0IFJvb3QxEDAOBgNVBAoMB1Rlc3RP\
+cmcwHhcNMjYxMjA4MDYxMTE1WhcNMzYxMjA1MDYxMTE1WjAuMRowGAYDVQQDDBFP\
+RkQgQ1JMIFRlc3QgUm9vdDEQMA4GA1UECgwHVGVzdE9yZzCBnzANBgkqhkiG9w0B\
+AQEFAAOBjQAwgYkCgYEA4HaxIAjZ7kFcONK5yO2Hz3TylzMb+MgHYJCQAxxAipup\
+y42Qq+cLLaLCc/siHVP8xtyY7KcnpRvmUcilL1C7gbUgVfg1A9Bci1XhRz1npydu\
+aoVu3ULGz/nFg07JtNtlXxyrRo0kB+gx50pvAEkz9d2hOsV7HlAKibYxYqPAUGsC\
+AwEAAaMyMDAwHQYDVR0OBBYEFFxxJ+XpRFs0O4I5EiJUrZ1WuzMYMA8GA1UdEwEB\
+/wQFMAMBAf8wDQYJKoZIhvcNAQELBQADgYEAu9c5MULfReIDrl8dP3x7BHmz6O89\
+5yD5IHZKiaV3yRyRAk+rxM23BOZ3vWWLvw9Um4kYrL9uXhU4Mats8YuuMdvUy4Ew\
+04MKTqQ0UHEtKkI3AaDpbeE2Hw2bKWUUINaMTCf1Qnf8WxPfb+KPIafjaJ4xgAVh\
+vP85rWWPD5FroxI=";
+        const LEAF_DER_B64: &str = "\
+MIIB0DCCATmgAwIBAgICEAEwDQYJKoZIhvcNAQELBQAwLjEaMBgGA1UEAwwRT0ZE\
+IENSTCBUZXN0IFJvb3QxEDAOBgNVBAoMB1Rlc3RPcmcwHhcNMjYxMjA4MDYxMTE1\
+WhcNMjcxMjA4MDYxMTE1WjAtMRkwFwYDVQQDDBBPRkQgUmV2b2tlZCBMZWFmMRAw\
+DgYDVQQKDAdUZXN0T3JnMIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDJ4cX6\
+ooUaNN2Sc0jtgKMQSUVjSFndQo5AGdORzyy5Y3UBn4Q5fpvjO8FBjgqtdeIZlfg5\
+APFqnQCTi5wb34/DBExc67dkFCluLkV6h0bdQS2LOJziGJdBkaQgzQ0yGbSNLhVt\
+TlsGfzUwESwECYaebVdUR+u4IKP7rrilpZgDkwIDAQABMA0GCSqGSIb3DQEBCwUA\
+A4GBADlWRXEyjS2C37T37Q3G1SXX5b/5C2U+2+mO2D9+l6UAc3duuurlmn/Jebjc\
+tzxbZBcFyHDpzx/DyNpNgnrzXFsX+2qLkSqbQhXTBWxpEg4VQ2IIAXrYxfytf1gX\
+2MVL8eRWah1pYzpPjHgCX5xkA4fqh8gA9nQEyygzeFIlqPCa";
+        const CRL_DER_B64: &str = "\
+MIIBHTCBhwIBATANBgkqhkiG9w0BAQsFADAuMRowGAYDVQQDDBFPRkQgQ1JMIFRl\
+c3QgUm9vdDEQMA4GA1UECgwHVGVzdE9yZxcNMjYxMjA4MDYxMTE1WhcNMjcwMTA3\
+MDYxMTE1WjAVMBMCAhABFw0yNjEyMDgwNjExMTVaoA4wDDAKBgNVHRQEAwIBATAN\
+BgkqhkiG9w0BAQsFAAOBgQBH+0/VkQ+yUEHqF28RW1Lwhaq2LWqf4wdOXC/GbveK\
+XYvxUekpiRcm6KY1dBHd06xDrhUdzNeI2HF5XJBagtk8SMvKRytaqTnpFtXVfO9s\
+9rwGrST3cRDCg9+OzxY1qwHk6czWt3XfREwv/tweMNtkkcfHCrFyBUkVIYI3gDVp\
+yA==";
+
+        let root_der = base64::engine::general_purpose::STANDARD
+            .decode(ROOT_DER_B64)
+            .unwrap();
+        let leaf_der = base64::engine::general_purpose::STANDARD
+            .decode(LEAF_DER_B64)
+            .unwrap();
+        let crl_der = base64::engine::general_purpose::STANDARD
+            .decode(CRL_DER_B64)
+            .unwrap();
+
+        // Parse DER, PEM, and bare-Base64 CRL inputs; reject garbage.
+        assert!(parse_crls_pem_or_der(b"not a crl").is_empty());
+        assert_eq!(parse_crls_pem_or_der(&crl_der).len(), 1);
+        let crl_pem = format!("-----BEGIN X509 CRL-----\n{CRL_DER_B64}\n-----END X509 CRL-----\n");
+        assert_eq!(parse_crls_pem_or_der(crl_pem.as_bytes()).len(), 1);
+        assert_eq!(parse_crls_pem_or_der(CRL_DER_B64.as_bytes()).len(), 1);
+
+        let info = inspect_crl_der(&crl_der).unwrap();
+        assert_eq!(info.issuer_cn.as_deref(), Some("OFD CRL Test Root"));
+        assert_eq!(info.issuer_org.as_deref(), Some("TestOrg"));
+        assert_eq!(info.revoked_count, 1);
+        assert_eq!(info.signature_alg, "SHA256withRSA");
+
+        let root_cert = Certificate::from_der(&root_der).unwrap();
+        let crl = CertificateList::from_der(&crl_der).unwrap();
+
+        // Without CRL -> leaf chains to root and is trusted.
+        let (_, status_no_crl, _) =
+            parse_and_check_cert(&leaf_der, &[], std::slice::from_ref(&root_cert), &[]);
+        assert_eq!(status_no_crl, TrustStatus::TrustedByAnchor);
+
+        // With valid CRL signed by root -> leaf serial 10:01 is flagged revoked!
+        let (_, status_with_crl, _) =
+            parse_and_check_cert(&leaf_der, &[], std::slice::from_ref(&root_cert), &[crl]);
+        match status_with_crl {
+            TrustStatus::CertRevoked(reason) => {
+                assert!(reason.contains("OFD Revoked Leaf"), "got: {reason}");
+                assert!(reason.contains("10:01"), "got: {reason}");
+            }
+            other => panic!("expected CertRevoked, got {other:?}"),
+        }
+
+        // Flip a signature bit in the CRL -> forged CRL must be cryptographically rejected!
+        let mut forged_der = crl_der.clone();
+        *forged_der.last_mut().unwrap() ^= 0x01;
+        let forged_crl = CertificateList::from_der(&forged_der).unwrap();
+        let (_, status_forged, _) =
+            parse_and_check_cert(&leaf_der, &[], &[root_cert], &[forged_crl]);
+        assert_eq!(status_forged, TrustStatus::TrustedByAnchor);
+    }
+
+    #[test]
+    fn builtin_national_roots_parse_and_verify_cryptographically() {
+        let builtins = builtin_root_anchors();
+        assert!(
+            builtins.len() >= 9,
+            "expected 7 NRCAC roots + China Tax CA bundle, got {}",
+            builtins.len()
+        );
+        let all_ders: Vec<Vec<u8>> = builtins.iter().map(|b| b.der.clone()).collect();
+        for item in &builtins {
+            let info = inspect_certificate_der(&item.der)
+                .unwrap_or_else(|| panic!("failed to parse built-in root: {}", item.label));
+            assert!(
+                verify_cert_signed_by_any(&item.der, &all_ders),
+                "built-in root failed cryptographic verification: {} ({:?})",
+                item.label,
+                info.subject_cn
+            );
+        }
+    }
+
+    #[test]
+    fn cms_message_digest_accepts_direct_and_gbt33190_prehashed_signature_xml() {
+        let sig_xml = b"<ofd:Signature><ofd:SignedInfo/></ofd:Signature>";
+        let direct = sm3::Sm3::digest(sig_xml).to_vec();
+        let prehashed = sm3::Sm3::digest(&direct).to_vec();
+        let tampered = sm3::Sm3::digest(b"<ofd:Signature><ofd:Evil/></ofd:Signature>").to_vec();
+
+        // Direct detached CMS: messageDigest == SM3(Signature.xml)
+        assert!(matches_cms_signature_xml_hash(
+            &direct,
+            "1.2.156.10197.1.401",
+            sig_xml
+        ));
+        // GB/T 33190 §18.2.1 pre-hashed detached CMS (AISINO / CAAC): SM3(SM3(Signature.xml))
+        assert!(matches_cms_signature_xml_hash(
+            &prehashed,
+            "1.2.156.10197.1.401",
+            sig_xml
+        ));
+        // Tampered Signature.xml must still fail!
+        assert!(!matches_cms_signature_xml_hash(
+            &tampered,
+            "1.2.156.10197.1.401",
+            sig_xml
+        ));
+        assert!(!matches_cms_signature_xml_hash(
+            &prehashed,
+            "1.2.156.10197.1.401",
+            b"<tampered/>"
+        ));
+    }
+
+    #[test]
+    fn builtin_cwca_aisino_sub_cas_chain_cryptographically_to_builtin_nrcac_roots() {
+        let roots: Vec<Vec<u8>> = builtin_root_anchors().into_iter().map(|b| b.der).collect();
+        let app_cas = builtin_app_ca_anchors();
+        assert_eq!(app_cas.len(), 6);
+        let inter_ders: Vec<Vec<u8>> = app_cas.iter().map(|b| b.der.clone()).collect();
+        for item in &app_cas {
+            assert!(
+                verify_cert_chains_to_any(&item.der, &inter_ders, &roots),
+                "built-in app CA failed multi-hop chain to NRCAC root: {}",
+                item.label
+            );
+        }
     }
 
     fn archive(entries: &[(&str, &[u8])]) -> Vec<u8> {

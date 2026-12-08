@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   BadgeCheck,
   ChevronDown,
@@ -23,7 +23,6 @@ import {
   Tag,
   Type,
   UserRound,
-  X,
 } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
@@ -98,6 +97,8 @@ function trustStatusLabel(status: TrustStatus) {
   switch (status) {
     case "trusted":
       return "已通过可信 CA 根证书验证";
+    case "certRevoked":
+      return "签名证书或签发 CA 已被 CRL 注销列表吊销";
     case "untrustedNoAnchor":
       return "未核验 CA 信任链（仅本地数学验签）";
     case "certInvalid":
@@ -130,19 +131,23 @@ function SignatureCard({ report }: { report: SignatureReport }) {
   const [expanded, setExpanded] = useState(false);
 
   const mathOk = report.integrityOk && report.cryptoStatus === "verified";
-  const badgeVariant: "success" | "warning" | "destructive" = !mathOk
-    ? "destructive"
-    : report.trustStatus === "trusted"
-      ? "success"
-      : "warning";
+  const revoked = report.trustStatus === "certRevoked";
+  const badgeVariant: "success" | "warning" | "destructive" =
+    !mathOk || revoked
+      ? "destructive"
+      : report.trustStatus === "trusted"
+        ? "success"
+        : "warning";
 
   const badgeLabel = !report.integrityOk
     ? "文件已修改"
-    : report.cryptoStatus !== "verified"
-      ? "验签失败"
-      : report.trustStatus === "trusted"
-        ? "有效且可信"
-        : "数学有效";
+    : revoked
+      ? "证书已吊销"
+      : report.cryptoStatus !== "verified"
+        ? "验签失败"
+        : report.trustStatus === "trusted"
+          ? "有效且可信"
+          : "数学有效";
 
   return (
     <div className="rounded-xl border border-border/70 bg-muted/25 p-3">
@@ -202,12 +207,19 @@ function SignatureCard({ report }: { report: SignatureReport }) {
           <dt className="text-muted-foreground">④ 信任链</dt>
           <dd
             className={
-              report.trustStatus === "trusted"
-                ? "text-right text-emerald-600"
-                : "text-right text-amber-600 dark:text-amber-400"
+              report.trustStatus === "certRevoked"
+                ? "text-right font-medium text-destructive"
+                : report.trustStatus === "trusted"
+                  ? "text-right text-emerald-600"
+                  : "text-right text-amber-600 dark:text-amber-400"
             }
+            title={report.trustDetail ?? undefined}
           >
-            {report.trustStatus === "trusted" ? "CA 可信" : "未核验 CA"}
+            {report.trustStatus === "certRevoked"
+              ? "证书已吊销"
+              : report.trustStatus === "trusted"
+                ? "CA 可信"
+                : "未核验 CA"}
           </dd>
         </div>
         {report.sealCertAuthorized !== null && (
@@ -338,38 +350,38 @@ function VerificationSummary() {
   const verification = useViewerStore((state) => state.verification);
   const verifying = useViewerStore((state) => state.verifying);
   const verify = useViewerStore((state) => state.verify);
-  const trustAnchorPaths = useViewerStore((state) => state.trustAnchorPaths);
-  const pickTrustAnchors = useViewerStore((state) => state.pickTrustAnchors);
-  const clearTrustAnchors = useViewerStore((state) => state.clearTrustAnchors);
+  const trustAnchors = useViewerStore((state) => state.trustAnchors);
+  const storedCrls = useViewerStore((state) => state.storedCrls);
+  const openTrustStore = useViewerStore((state) => state.openTrustStore);
+  const refreshTrustAnchors = useViewerStore(
+    (state) => state.refreshTrustAnchors,
+  );
   const exportReport = useViewerStore((state) => state.exportReport);
   const signatureCount =
     useViewerStore((state) => state.document?.signatureCount) ?? 0;
   const sealCount = useViewerStore((state) => state.document?.sealCount) ?? 0;
 
+  useEffect(() => {
+    void refreshTrustAnchors();
+  }, [refreshTrustAnchors]);
+
+  const enabledAnchorCount = trustAnchors.filter((a) => a.enabled).length;
+  const enabledCrlCount = storedCrls.filter((c) => c.enabled).length;
+
   const trustAnchorBar = (
-    <div className="flex items-center justify-between gap-1.5 rounded-lg border border-border/70 bg-background/70 px-2.5 py-1.5 text-[11px]">
-      <button
-        type="button"
-        onClick={() => void pickTrustAnchors()}
-        className="truncate text-left text-primary hover:underline"
-        title="导入 PEM/DER 格式的可信 CA 根证书以验证多级证书链"
-      >
-        {trustAnchorPaths.length > 0
-          ? `已加载 ${trustAnchorPaths.length} 个 CA 信任锚（添加）`
-          : "+ 导入 CA 根证书 (PEM/DER)"}
-      </button>
-      {trustAnchorPaths.length > 0 && (
-        <button
-          type="button"
-          onClick={clearTrustAnchors}
-          aria-label="清空已加载的 CA 信任锚"
-          title="清空 CA 信任锚"
-          className="rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
-        >
-          <X className="size-3" />
-        </button>
-      )}
-    </div>
+    <button
+      type="button"
+      onClick={() => void openTrustStore()}
+      className="flex w-full items-center justify-between gap-2 rounded-lg border border-border/70 bg-background/70 px-2.5 py-1.5 text-left text-[11px] transition-colors hover:bg-accent/60"
+      title="管理持久化本地 CA 根证书与 CRL 注销列表（支持 .p7b / .cer / .pem / .crl）"
+    >
+      <span className="truncate font-medium text-primary">
+        根证书与注销列表
+      </span>
+      <Badge variant="secondary">
+        {enabledAnchorCount} CA · {enabledCrlCount} CRL
+      </Badge>
+    </button>
   );
 
   if (signatureCount === 0) {
@@ -384,6 +396,7 @@ function VerificationSummary() {
             ? `检测到 ${sealCount} 枚电子印章外观，但文档不包含可供校验的数字签名记录。`
             : "文档中没有可供核验的数字签名信息。"}
         </p>
+        <div className="mt-3">{trustAnchorBar}</div>
       </div>
     );
   }

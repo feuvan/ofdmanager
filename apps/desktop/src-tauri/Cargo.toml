@@ -18,6 +18,7 @@ cc = "1"
 [dependencies]
 ofd-core = { path = "../../../crates/ofd-core" }
 ofd-pdf = { path = "../../../crates/ofd-pdf" }
+ofd-trust = { path = "../../../crates/ofd-trust" }
 fontdb = { workspace = true, features = ["fs", "memmap", "fontconfig"] }
 image.workspace = true
 # Retained for image-only PDF compatibility alongside streaming ofd-pdf.

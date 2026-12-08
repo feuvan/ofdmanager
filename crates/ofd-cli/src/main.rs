@@ -119,19 +119,67 @@ enum Commands {
         #[arg(long)]
         image_only: bool,
     },
-    /// Verify protected-file digests, Signature.xml binding, and SM2/SES/CMS signatures
+    /// Verify protected-file digests, Signature.xml binding, and SM2/RSA/SES/CMS signatures
     Verify {
         /// Path to the input .ofd file
         input: PathBuf,
-        /// Optional trusted CA certificate file(s) in PEM or DER format (repeatable)
+        /// Optional trusted CA certificate file(s) in PEM, DER, or PKCS#7 (.p7b/.p7c) format (repeatable)
         #[arg(long = "ca")]
         ca_files: Vec<PathBuf>,
+        /// Optional directory of trusted CA certificates and CRLs (.pem/.crt/.cer/.der/.p7b/.p7c/.crl), repeatable (also honors OFD_TRUST_STORE)
+        #[arg(long = "ca-dir")]
+        ca_dirs: Vec<PathBuf>,
+        /// Optional X.509 Certificate Revocation List (.crl) file(s) in DER or PEM format (repeatable)
+        #[arg(long = "crl")]
+        crl_files: Vec<PathBuf>,
+        /// Disable compiled-in national root CAs (NRCAC / China Tax) and persistent synced trust store
+        #[arg(long)]
+        no_builtin_roots: bool,
         /// Emit machine-readable JSON
         #[arg(long)]
         json: bool,
         /// Optional path to write an audit-ready PDF verification report
         #[arg(long)]
         report: Option<PathBuf>,
+    },
+    /// Manage and synchronize official national root CAs, operating CAs, and CRLs
+    Trust {
+        #[command(subcommand)]
+        action: TrustCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum TrustCommands {
+    /// Synchronize official root CAs, operating CAs, and/or CRLs from rootca.gov.cn & chinatax.gov.cn
+    Sync {
+        /// Synchronize official national root CAs
+        #[arg(long)]
+        roots: bool,
+        /// Synchronize official operating / application CAs (yyCAzs)
+        #[arg(long)]
+        app_cas: bool,
+        /// Synchronize official X.509 Certificate Revocation Lists (zszxlb)
+        #[arg(long)]
+        crls: bool,
+        /// Force re-downloading already synced operating CAs
+        #[arg(long)]
+        force: bool,
+        /// Override trust store directory (defaults to OFD_TRUST_STORE or platform app data dir)
+        #[arg(long)]
+        store_dir: Option<PathBuf>,
+        /// Emit machine-readable JSON summary
+        #[arg(long)]
+        json: bool,
+    },
+    /// List compiled-in national roots, synced/imported CAs, and CRLs
+    List {
+        /// Override trust store directory
+        #[arg(long)]
+        store_dir: Option<PathBuf>,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -196,9 +244,21 @@ fn main() -> ExitCode {
         Commands::Verify {
             input,
             ca_files,
+            ca_dirs,
+            crl_files,
+            no_builtin_roots,
             json,
             report,
-        } => cmd_verify(&input, &ca_files, json, report.as_deref()),
+        } => cmd_verify(
+            &input,
+            &ca_files,
+            &ca_dirs,
+            &crl_files,
+            !no_builtin_roots,
+            json,
+            report.as_deref(),
+        ),
+        Commands::Trust { action } => cmd_trust(action),
     };
 
     match result {
@@ -793,26 +853,246 @@ fn cmd_convert(
     Ok(ExitCode::SUCCESS)
 }
 
+fn load_ca_anchors_from_dir(
+    dir: &Path,
+    anchors_out: &mut Vec<Vec<u8>>,
+    crls_out: &mut Vec<Vec<u8>>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let entries = std::fs::read_dir(dir)
+        .map_err(|e| format!("failed to read CA directory {}: {e}", dir.display()))?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase());
+        if ext.as_deref() == Some("crl") {
+            if let Ok(raw) = std::fs::read(&path) {
+                crls_out.extend(ofd_core::sign::parse_crls_pem_or_der(&raw));
+            }
+            continue;
+        }
+        if !matches!(
+            ext.as_deref(),
+            Some("pem" | "crt" | "cer" | "der" | "p7b" | "p7c")
+        ) {
+            continue;
+        }
+        if let Ok(raw) = std::fs::read(&path) {
+            anchors_out.extend(ofd_core::sign::parse_trust_anchors_pem_or_der(&raw));
+        }
+    }
+    Ok(())
+}
+
+fn default_cli_trust_store_dir() -> PathBuf {
+    if let Ok(env_store) = std::env::var("OFD_TRUST_STORE") {
+        let mut paths = std::env::split_paths(&env_store);
+        if let Some(first) = paths.next() {
+            if paths.next().is_none() && (first.is_dir() || !first.exists()) {
+                return first;
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if let Ok(home) = std::env::var("HOME") {
+        return PathBuf::from(home)
+            .join("Library")
+            .join("Application Support")
+            .join("com.ofdmanager.desktop")
+            .join("trust-store");
+    }
+    #[cfg(target_os = "windows")]
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        return PathBuf::from(appdata)
+            .join("com.ofdmanager.desktop")
+            .join("trust-store");
+    }
+    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+        return PathBuf::from(xdg)
+            .join("com.ofdmanager.desktop")
+            .join("trust-store");
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        return PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("com.ofdmanager.desktop")
+            .join("trust-store");
+    }
+    PathBuf::from(".ofdmanager-trust-store")
+}
+
+fn cmd_trust(action: TrustCommands) -> Result<ExitCode, Box<dyn std::error::Error>> {
+    match action {
+        TrustCommands::Sync {
+            roots,
+            app_cas,
+            crls,
+            force,
+            store_dir,
+            json,
+        } => {
+            let dir = store_dir.unwrap_or_else(default_cli_trust_store_dir);
+            let any_selected = roots || app_cas || crls;
+            let req = ofd_trust::SyncRequest {
+                roots: if any_selected { roots } else { true },
+                app_cas: if any_selected { app_cas } else { true },
+                crls: if any_selected { crls } else { true },
+                force,
+            };
+            let summary = ofd_trust::sync_official_trust_store(&dir, &req)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+            } else {
+                println!("Trust store: {}", dir.display());
+                println!(
+                    "  Root CAs:        +{} added, {} existing",
+                    summary.roots_added, summary.roots_skipped
+                );
+                println!(
+                    "  Application CAs: +{} added, {} existing, {} rejected",
+                    summary.app_cas_added, summary.app_cas_skipped, summary.app_cas_rejected
+                );
+                println!(
+                    "  CRLs:            +{} updated, {} existing, {} rejected",
+                    summary.crls_updated, summary.crls_skipped, summary.crls_rejected
+                );
+                println!(
+                    "  Totals:          {} anchors, {} CRLs",
+                    summary.anchors.len(),
+                    summary.crls.len()
+                );
+                for w in &summary.warnings {
+                    eprintln!("  warning: {w}");
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        TrustCommands::List { store_dir, json } => {
+            let dir = store_dir.unwrap_or_else(default_cli_trust_store_dir);
+            let anchors = ofd_trust::list_anchors(&dir)?;
+            let crls = ofd_trust::list_crls(&dir)?;
+            let state = ofd_trust::load_sync_state(&dir);
+            if json {
+                #[derive(Serialize)]
+                #[serde(rename_all = "camelCase")]
+                struct TrustListJson {
+                    store_dir: String,
+                    sync_state: ofd_trust::TrustSyncState,
+                    anchors: Vec<ofd_trust::StoredAnchorRecord>,
+                    crls: Vec<ofd_trust::StoredCrlRecord>,
+                }
+                let payload = TrustListJson {
+                    store_dir: dir.display().to_string(),
+                    sync_state: state,
+                    anchors,
+                    crls,
+                };
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                println!("Trust store: {}", dir.display());
+                println!("Anchors ({}):", anchors.len());
+                for a in &anchors {
+                    println!(
+                        "  [{:?}/{:?}] {} ({}) | valid {}..{}",
+                        a.origin,
+                        a.category,
+                        a.subject_cn
+                            .as_deref()
+                            .or(a.subject_org.as_deref())
+                            .unwrap_or(&a.source_name),
+                        a.public_key_alg,
+                        a.not_before,
+                        a.not_after
+                    );
+                }
+                println!("CRLs ({}):", crls.len());
+                for c in &crls {
+                    println!(
+                        "  [{:?}] {} | revoked={} | updated={}",
+                        c.origin,
+                        c.issuer_cn
+                            .as_deref()
+                            .or(c.issuer_org.as_deref())
+                            .unwrap_or(&c.source_name),
+                        c.revoked_count,
+                        c.this_update
+                    );
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
 fn cmd_verify(
     input: &Path,
     ca_files: &[PathBuf],
+    ca_dirs: &[PathBuf],
+    crl_files: &[PathBuf],
+    use_builtin_and_store: bool,
     json: bool,
     report_pdf: Option<&Path>,
 ) -> Result<ExitCode, Box<dyn std::error::Error>> {
     let bytes = read_ofd(input)?;
-    let mut trust_anchors = Vec::new();
+    let (mut trust_anchors, mut crls) = if use_builtin_and_store {
+        let store_dir = default_cli_trust_store_dir();
+        let mat = ofd_trust::load_effective_trust_material(&store_dir, true);
+        (mat.trust_anchors, mat.crls)
+    } else {
+        (Vec::new(), Vec::new())
+    };
     for ca_path in ca_files {
         let raw = std::fs::read(ca_path)
             .map_err(|e| format!("failed to read CA file {}: {e}", ca_path.display()))?;
         let parsed = ofd_core::sign::parse_trust_anchors_pem_or_der(&raw);
         if parsed.is_empty() {
             return Err(format!(
-                "CA file {} contains no valid PEM/DER X.509 certificates",
+                "CA file {} contains no valid X.509 or PKCS#7 (.p7b) certificates",
                 ca_path.display()
             )
             .into());
         }
         trust_anchors.extend(parsed);
+    }
+    for crl_path in crl_files {
+        let raw = std::fs::read(crl_path)
+            .map_err(|e| format!("failed to read CRL file {}: {e}", crl_path.display()))?;
+        let parsed = ofd_core::sign::parse_crls_pem_or_der(&raw);
+        if parsed.is_empty() {
+            return Err(format!(
+                "CRL file {} contains no valid X.509 CRL",
+                crl_path.display()
+            )
+            .into());
+        }
+        crls.extend(parsed);
+    }
+    for dir in ca_dirs {
+        load_ca_anchors_from_dir(dir, &mut trust_anchors, &mut crls)?;
+    }
+    if let Ok(env_store) = std::env::var("OFD_TRUST_STORE") {
+        for raw_path in std::env::split_paths(&env_store) {
+            if raw_path.is_dir() {
+                load_ca_anchors_from_dir(&raw_path, &mut trust_anchors, &mut crls)?;
+            } else if raw_path.is_file() {
+                if let Ok(raw) = std::fs::read(&raw_path) {
+                    if raw_path
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("crl"))
+                    {
+                        crls.extend(ofd_core::sign::parse_crls_pem_or_der(&raw));
+                    } else {
+                        trust_anchors.extend(ofd_core::sign::parse_trust_anchors_pem_or_der(&raw));
+                    }
+                }
+            }
+        }
     }
 
     let pkg = ofd_core::open(bytes.clone())?;
@@ -839,6 +1119,7 @@ fn cmd_verify(
         &signatures,
         ofd_core::sign::VerifyOptions {
             trust_anchors,
+            crls,
             ..Default::default()
         },
     )?;
@@ -939,15 +1220,17 @@ fn cmd_verify(
                     cert.issuer_cn.as_deref().unwrap_or("-")
                 );
                 println!("  cert validity: {} .. {}", cert.not_before, cert.not_after);
+                println!("  cert sha256:   {}", cert.sha256_fingerprint);
             }
             println!(
                 "  trust chain:   {}",
                 match &r.trust_status {
-                    TrustStatus::TrustedByAnchor => "trusted by supplied CA anchor",
+                    TrustStatus::TrustedByAnchor => "trusted by supplied CA anchor".to_string(),
+                    TrustStatus::CertRevoked(msg) => format!("REVOKED ({msg})"),
                     TrustStatus::UntrustedNoAnchor =>
-                        "NOT verified against a CA root (math check only)",
-                    TrustStatus::CertInvalid(e) => e.as_str(),
-                    TrustStatus::NoCertificate => "no certificate",
+                        "NOT verified against a CA root (math check only)".to_string(),
+                    TrustStatus::CertInvalid(e) => e.clone(),
+                    TrustStatus::NoCertificate => "no certificate".to_string(),
                 }
             );
             println!("  protected files ({}):", r.references.len());
@@ -960,7 +1243,9 @@ fn cmd_verify(
         );
     }
 
-    let all_ok = reports.iter().all(|r| r.crypto_ok());
+    let all_ok = reports
+        .iter()
+        .all(|r| r.crypto_ok() && !matches!(r.trust_status, TrustStatus::CertRevoked(_)));
     Ok(if all_ok && !verification_incomplete {
         ExitCode::SUCCESS
     } else {

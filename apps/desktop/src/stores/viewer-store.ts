@@ -2,6 +2,7 @@ import { create } from "zustand";
 
 import {
   cancelExportJob,
+  chooseCrlFiles,
   chooseDocument,
   chooseExportDestination,
   chooseMultipleDocuments,
@@ -10,12 +11,23 @@ import {
   closeDocument as closeDocumentCommand,
   exportDocumentPdf,
   exportVerificationReport,
+  getTrustSyncState,
+  importCrls,
+  importTrustAnchors,
+  listCrls,
+  listTrustAnchors,
   openDocument,
   openLaunchDocument,
   printDocument,
+  removeCrl,
+  removeTrustAnchor,
   searchDocumentText,
   selectDocumentView,
+  setTrustAutoSync,
   startBatchExport,
+  syncTrustStore,
+  toggleCrl,
+  toggleTrustAnchor,
   verifyDocument,
   type BatchItemStatus,
   type BatchItemUpdate,
@@ -26,6 +38,11 @@ import {
   type ExportResult,
   type SearchHitDto,
   type SignatureReport,
+  type StoredAnchorRecord,
+  type StoredCrlRecord,
+  type TrustSyncRequest,
+  type TrustSyncState,
+  type TrustSyncSummary,
 } from "@/lib/tauri";
 
 export const MIN_ZOOM = 0.4;
@@ -61,10 +78,16 @@ interface ViewerState {
   loading: boolean;
   draggingFiles: boolean;
 
-  // Verification
+  // Verification & Trust Store
   verifying: boolean;
   verification: SignatureReport[] | null;
-  trustAnchorPaths: string[];
+  trustStoreOpen: boolean;
+  trustAnchors: StoredAnchorRecord[];
+  storedCrls: StoredCrlRecord[];
+  trustSyncState: TrustSyncState | null;
+  trustSyncing: boolean;
+  trustSyncTarget: "all" | "roots" | "appCas" | "crls" | null;
+  trustStoreNotice: string | null;
 
   // Search
   searchOpen: boolean;
@@ -118,10 +141,26 @@ interface ViewerState {
   toggleInspector: () => void;
   setDraggingFiles: (dragging: boolean) => void;
 
-  // Verification
+  // Verification & Trust Store
   verify: () => Promise<void>;
-  pickTrustAnchors: () => Promise<void>;
-  clearTrustAnchors: () => void;
+  openTrustStore: () => Promise<void>;
+  closeTrustStore: () => void;
+  refreshTrustAnchors: () => Promise<void>;
+  importTrustAnchorFiles: () => Promise<void>;
+  setTrustAnchorEnabled: (
+    fingerprint: string,
+    enabled: boolean,
+  ) => Promise<void>;
+  deleteTrustAnchor: (fingerprint: string) => Promise<void>;
+  importCrlFiles: () => Promise<void>;
+  setCrlEnabled: (fingerprint: string, enabled: boolean) => Promise<void>;
+  deleteCrl: (fingerprint: string) => Promise<void>;
+  syncOfficialTrust: (
+    target: "all" | "roots" | "appCas" | "crls",
+    force?: boolean,
+  ) => Promise<void>;
+  toggleAutoSync: (enabled: boolean) => Promise<void>;
+  applyTrustSyncSummary: (summary: TrustSyncSummary) => void;
   exportReport: (format: "pdf" | "json") => Promise<void>;
 
   // Search
@@ -207,7 +246,13 @@ export const useViewerStore = create<ViewerState>((set, get) => ({
 
   verifying: false,
   verification: null,
-  trustAnchorPaths: [],
+  trustStoreOpen: false,
+  trustAnchors: [],
+  storedCrls: [],
+  trustSyncState: null,
+  trustSyncing: false,
+  trustSyncTarget: null,
+  trustStoreNotice: null,
 
   searchOpen: false,
   searchQuery: "",
@@ -415,10 +460,9 @@ export const useViewerStore = create<ViewerState>((set, get) => ({
 
   verify: async () => {
     const generation = operationGeneration;
-    const caPaths = get().trustAnchorPaths;
     set({ verifying: true, error: null });
     try {
-      const verification = await verifyDocument(caPaths);
+      const verification = await verifyDocument();
       if (generation !== operationGeneration) {
         return;
       }
@@ -431,18 +475,41 @@ export const useViewerStore = create<ViewerState>((set, get) => ({
     }
   },
 
-  pickTrustAnchors: async () => {
+  refreshTrustAnchors: async () => {
+    try {
+      const [trustAnchors, storedCrls, trustSyncState] = await Promise.all([
+        listTrustAnchors(),
+        listCrls(),
+        getTrustSyncState(),
+      ]);
+      set({ trustAnchors, storedCrls, trustSyncState });
+    } catch (error) {
+      set({ error: errorMessage(error) });
+    }
+  },
+
+  openTrustStore: async () => {
+    set({ trustStoreOpen: true, trustStoreNotice: null });
+    await get().refreshTrustAnchors();
+  },
+
+  closeTrustStore: () => {
+    set({ trustStoreOpen: false, trustStoreNotice: null });
+  },
+
+  importTrustAnchorFiles: async () => {
     try {
       const selected = await chooseTrustAnchorFiles();
       if (selected.length === 0) {
         return;
       }
-      const existing = new Set(get().trustAnchorPaths);
-      for (const p of selected) {
-        existing.add(p);
-      }
-      set({ trustAnchorPaths: Array.from(existing) });
-      if (get().document && get().document!.signatureCount > 0) {
+      const res = await importTrustAnchors(selected);
+      const notice =
+        res.added > 0
+          ? `已导入 ${res.added} 张证书${res.skippedDuplicates > 0 ? `（跳过 ${res.skippedDuplicates} 张重复）` : ""}`
+          : `所选证书已全部在信任库中（跳过 ${res.skippedDuplicates} 张重复）`;
+      set({ trustAnchors: res.anchors, trustStoreNotice: notice });
+      if (get().document && get().verification) {
         await get().verify();
       }
     } catch (error) {
@@ -450,8 +517,147 @@ export const useViewerStore = create<ViewerState>((set, get) => ({
     }
   },
 
-  clearTrustAnchors: () => {
-    set({ trustAnchorPaths: [] });
+  setTrustAnchorEnabled: async (fingerprint, enabled) => {
+    try {
+      const trustAnchors = await toggleTrustAnchor(fingerprint, enabled);
+      set({ trustAnchors, trustStoreNotice: null });
+      if (get().document && get().verification) {
+        await get().verify();
+      }
+    } catch (error) {
+      set({ error: errorMessage(error) });
+    }
+  },
+
+  deleteTrustAnchor: async (fingerprint) => {
+    try {
+      const trustAnchors = await removeTrustAnchor(fingerprint);
+      set({ trustAnchors, trustStoreNotice: null });
+      if (get().document && get().verification) {
+        await get().verify();
+      }
+    } catch (error) {
+      set({ error: errorMessage(error) });
+    }
+  },
+
+  importCrlFiles: async () => {
+    try {
+      const selected = await chooseCrlFiles();
+      if (selected.length === 0) {
+        return;
+      }
+      const res = await importCrls(selected);
+      const notice =
+        res.added > 0
+          ? `已导入 ${res.added} 份注销列表 (CRL)${res.skippedDuplicates > 0 ? `（跳过 ${res.skippedDuplicates} 份重复）` : ""}`
+          : `所选 CRL 已全部在信任库中（跳过 ${res.skippedDuplicates} 份重复）`;
+      set({ storedCrls: res.crls, trustStoreNotice: notice });
+      if (get().document && get().verification) {
+        await get().verify();
+      }
+    } catch (error) {
+      set({ error: errorMessage(error) });
+    }
+  },
+
+  setCrlEnabled: async (fingerprint, enabled) => {
+    try {
+      const storedCrls = await toggleCrl(fingerprint, enabled);
+      set({ storedCrls, trustStoreNotice: null });
+      if (get().document && get().verification) {
+        await get().verify();
+      }
+    } catch (error) {
+      set({ error: errorMessage(error) });
+    }
+  },
+
+  deleteCrl: async (fingerprint) => {
+    try {
+      const storedCrls = await removeCrl(fingerprint);
+      set({ storedCrls, trustStoreNotice: null });
+      if (get().document && get().verification) {
+        await get().verify();
+      }
+    } catch (error) {
+      set({ error: errorMessage(error) });
+    }
+  },
+
+  syncOfficialTrust: async (target, force = false) => {
+    if (get().trustSyncing) {
+      return;
+    }
+    const request: TrustSyncRequest = {
+      roots: target === "all" || target === "roots",
+      appCas: target === "all" || target === "appCas",
+      crls: target === "all" || target === "crls",
+      force,
+    };
+    set({
+      trustSyncing: true,
+      trustSyncTarget: target,
+      trustStoreNotice: null,
+    });
+    try {
+      const summary = await syncTrustStore(request);
+      const parts: string[] = [];
+      if (request.roots) {
+        parts.push(`根证书 +${summary.rootsAdded}`);
+      }
+      if (request.appCas) {
+        parts.push(
+          `应用证书 +${summary.appCasAdded}${summary.appCasRejected > 0 ? `（拒绝 ${summary.appCasRejected}）` : ""}`,
+        );
+      }
+      if (request.crls) {
+        parts.push(
+          `注销列表更新 ${summary.crlsUpdated}${summary.crlsRejected > 0 ? `（拒绝 ${summary.crlsRejected}）` : ""}`,
+        );
+      }
+      const warnSuffix =
+        summary.warnings.length > 0
+          ? ` · ${summary.warnings.length} 条提示`
+          : "";
+      set({
+        trustAnchors: summary.anchors,
+        storedCrls: summary.crls,
+        trustSyncState: summary.syncState,
+        trustSyncing: false,
+        trustSyncTarget: null,
+        trustStoreNotice: `官方同步完成：${parts.join("，")}${warnSuffix}`,
+      });
+      if (get().document && get().verification) {
+        await get().verify();
+      }
+    } catch (error) {
+      set({
+        trustSyncing: false,
+        trustSyncTarget: null,
+        error: errorMessage(error),
+      });
+    }
+  },
+
+  toggleAutoSync: async (enabled) => {
+    try {
+      const trustSyncState = await setTrustAutoSync(enabled);
+      set({ trustSyncState });
+    } catch (error) {
+      set({ error: errorMessage(error) });
+    }
+  },
+
+  applyTrustSyncSummary: (summary) => {
+    set({
+      trustAnchors: summary.anchors,
+      storedCrls: summary.crls,
+      trustSyncState: summary.syncState,
+    });
+    if (get().document && get().verification) {
+      void get().verify();
+    }
   },
 
   exportReport: async (format) => {
@@ -468,11 +674,7 @@ export const useViewerStore = create<ViewerState>((set, get) => ({
       if (!dest) {
         return;
       }
-      const result = await exportVerificationReport(
-        dest,
-        format,
-        get().trustAnchorPaths,
-      );
+      const result = await exportVerificationReport(dest, format);
       set({ exportResult: result });
     } catch (error) {
       set({ error: errorMessage(error) });

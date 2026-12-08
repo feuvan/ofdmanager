@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/ofd-core",
     "crates/ofd-pdf",
+    "crates/ofd-trust",
     "crates/ofd-cli",
     "crates/ofd-quicklook",
     "apps/desktop/src-tauri",

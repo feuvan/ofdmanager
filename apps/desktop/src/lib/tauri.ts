@@ -220,6 +220,93 @@ export interface CertificateInfo {
   notAfter: string;
   publicKeyAlg: string;
   selfSigned: boolean;
+  sha256Fingerprint: string;
+  isCa: boolean;
+}
+
+export type AnchorCategory = "root" | "appCa";
+export type TrustOrigin = "builtin" | "synced" | "manual";
+
+export interface StoredAnchorRecord {
+  fingerprint: string;
+  fileName: string;
+  sourceName: string;
+  enabled: boolean;
+  addedAt: string;
+  subjectCn: string | null;
+  subjectOrg: string | null;
+  subjectOu: string | null;
+  issuerCn: string | null;
+  issuerOrg: string | null;
+  serialHex: string;
+  notBefore: string;
+  notAfter: string;
+  publicKeyAlg: string;
+  selfSigned: boolean;
+  isCa: boolean;
+  category: AnchorCategory;
+  origin: TrustOrigin;
+  sourceUrl: string | null;
+  immutable: boolean;
+}
+
+export interface ImportTrustAnchorsResult {
+  added: number;
+  skippedDuplicates: number;
+  anchors: StoredAnchorRecord[];
+}
+
+export interface StoredCrlRecord {
+  fingerprint: string;
+  fileName: string;
+  sourceName: string;
+  enabled: boolean;
+  addedAt: string;
+  issuerCn: string | null;
+  issuerOrg: string | null;
+  thisUpdate: string;
+  nextUpdate: string | null;
+  revokedCount: number;
+  signatureAlg: string;
+  origin: TrustOrigin;
+  sourceUrl: string | null;
+}
+
+export interface ImportCrlsResult {
+  added: number;
+  skippedDuplicates: number;
+  crls: StoredCrlRecord[];
+}
+
+export interface TrustSyncState {
+  lastRootsSyncAt: string | null;
+  lastAppCasSyncAt: string | null;
+  lastCrlsSyncAt: string | null;
+  lastSyncEpochSecs: number | null;
+  lastError: string | null;
+  autoSyncEnabled: boolean;
+}
+
+export interface TrustSyncRequest {
+  roots: boolean;
+  appCas: boolean;
+  crls: boolean;
+  force?: boolean;
+}
+
+export interface TrustSyncSummary {
+  rootsAdded: number;
+  rootsSkipped: number;
+  appCasAdded: number;
+  appCasSkipped: number;
+  appCasRejected: number;
+  crlsUpdated: number;
+  crlsSkipped: number;
+  crlsRejected: number;
+  warnings: string[];
+  syncState: TrustSyncState;
+  anchors: StoredAnchorRecord[];
+  crls: StoredCrlRecord[];
 }
 
 export interface SealMetadata {
@@ -241,6 +328,7 @@ export type CryptoStatus =
 
 export type TrustStatus =
   | "trusted"
+  | "certRevoked"
   | "untrustedNoAnchor"
   | "certInvalid"
   | "noCertificate";
@@ -392,13 +480,85 @@ export async function chooseTrustAnchorFiles() {
     multiple: true,
     directory: false,
     filters: [
-      { name: "X.509 根证书", extensions: ["pem", "crt", "cer", "der"] },
+      {
+        name: "X.509 / PKCS#7 证书",
+        extensions: ["p7b", "p7c", "cer", "crt", "pem", "der"],
+      },
     ],
   });
   if (Array.isArray(selected)) {
     return selected.filter((p): p is string => typeof p === "string");
   }
   return typeof selected === "string" ? [selected] : [];
+}
+
+export async function listTrustAnchors() {
+  return invoke<StoredAnchorRecord[]>("list_trust_anchors");
+}
+
+export async function importTrustAnchors(paths: string[]) {
+  return invoke<ImportTrustAnchorsResult>("import_trust_anchors", { paths });
+}
+
+export async function toggleTrustAnchor(fingerprint: string, enabled: boolean) {
+  return invoke<StoredAnchorRecord[]>("toggle_trust_anchor", {
+    fingerprint,
+    enabled,
+  });
+}
+
+export async function removeTrustAnchor(fingerprint: string) {
+  return invoke<StoredAnchorRecord[]>("remove_trust_anchor", { fingerprint });
+}
+
+export async function chooseCrlFiles() {
+  const selected = await open({
+    multiple: true,
+    directory: false,
+    filters: [{ name: "X.509 证书注销列表", extensions: ["crl", "pem"] }],
+  });
+  if (Array.isArray(selected)) {
+    return selected.filter((p): p is string => typeof p === "string");
+  }
+  return typeof selected === "string" ? [selected] : [];
+}
+
+export async function listCrls() {
+  return invoke<StoredCrlRecord[]>("list_crls");
+}
+
+export async function importCrls(paths: string[]) {
+  return invoke<ImportCrlsResult>("import_crls", { paths });
+}
+
+export async function toggleCrl(fingerprint: string, enabled: boolean) {
+  return invoke<StoredCrlRecord[]>("toggle_crl", { fingerprint, enabled });
+}
+
+export async function removeCrl(fingerprint: string) {
+  return invoke<StoredCrlRecord[]>("remove_crl", { fingerprint });
+}
+
+export async function getTrustSyncState() {
+  return invoke<TrustSyncState>("get_trust_sync_state");
+}
+
+export async function setTrustAutoSync(enabled: boolean) {
+  return invoke<TrustSyncState>("set_trust_auto_sync", { enabled });
+}
+
+export async function syncTrustStore(request?: TrustSyncRequest) {
+  return invoke<TrustSyncSummary>("sync_trust_store", {
+    request: request ?? { roots: true, appCas: true, crls: true, force: false },
+  });
+}
+
+export async function listenForTrustStoreSynced(
+  onSynced: (summary: TrustSyncSummary) => void,
+) {
+  return listen<TrustSyncSummary>("trust-store-synced", (event) => {
+    onSynced(event.payload);
+  });
 }
 
 export async function closeDocument() {

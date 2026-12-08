@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 ofd-core = { path = "../ofd-core" }
 ofd-pdf = { path = "../ofd-pdf" }
+ofd-trust = { path = "../ofd-trust" }
 clap.workspace = true
 fontdb = { workspace = true, features = ["fs", "memmap", "fontconfig"] }
 image.workspace = true

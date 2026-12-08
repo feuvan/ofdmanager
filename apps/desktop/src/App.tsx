@@ -21,6 +21,7 @@ import { EmptyState } from "@/components/viewer/empty-state";
 import { ExportDialog } from "@/components/viewer/export-dialog";
 import { SearchBar } from "@/components/viewer/search-bar";
 import { StatusBar } from "@/components/viewer/status-bar";
+import { TrustStoreModal } from "@/components/viewer/trust-store-modal";
 import { ViewerToolbar } from "@/components/viewer/viewer-toolbar";
 import { Button } from "@/components/ui/button";
 import {
@@ -30,6 +31,7 @@ import {
   listenForFileDrop,
   listenForMenuAction,
   listenForOpenDocumentRequest,
+  listenForTrustStoreSynced,
   openExportedFile,
   revealExportedFile,
 } from "@/lib/tauri";
@@ -83,6 +85,12 @@ export default function App() {
   useTauriListener(
     listenForBatchItemUpdated,
     (update) => useViewerStore.getState().applyBatchItemUpdate(update),
+    setError,
+    tauriRuntime,
+  );
+  useTauriListener(
+    listenForTrustStoreSynced,
+    (summary) => useViewerStore.getState().applyTrustSyncSummary(summary),
     setError,
     tauriRuntime,
   );
@@ -281,6 +289,7 @@ export default function App() {
 
         <ExportDialog />
         <BatchQueueModal />
+        <TrustStoreModal />
 
         {exporting && (
           <div

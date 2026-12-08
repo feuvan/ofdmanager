@@ -521,6 +521,7 @@ fn crypto_status_text(s: &CryptoStatus) -> String {
 fn trust_status_text(s: &TrustStatus) -> String {
     match s {
         TrustStatus::TrustedByAnchor => "已通过指定可信 CA 根证书验证".into(),
+        TrustStatus::CertRevoked(msg) => format!("证书已被吊销：{msg}"),
         TrustStatus::UntrustedNoAnchor => {
             "未核验 CA 信任链（未提供根证书，仅完成本地数学验签）".into()
         }

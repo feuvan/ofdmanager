@@ -545,6 +545,54 @@ pub fn decode_ses_seal_der(der: &[u8]) -> Option<SesSeal> {
     decode_eseal(&outer)
 }
 
+/// Extract all X.509 certificates embedded in a DER-encoded PKCS#7 / CMS
+/// `SignedData` bundle (`.p7b` / `.p7c`, RFC 5652 §5.1 / GM/T 0010), including
+/// certs-only bundles with empty `signerInfos` (e.g. China Tax `taxca.p7b`).
+pub fn decode_pkcs7_certificates(der: &[u8]) -> Vec<Vec<u8>> {
+    let Some((outer, _)) = read_tlv(der) else {
+        return Vec::new();
+    };
+    if outer.tag != SEQUENCE {
+        return Vec::new();
+    }
+    let ci = children(outer.content);
+    let sd_node = if ci.len() >= 2 && ci[0].tag == OID && ci[1].tag == 0xa0 {
+        let Some(oid) = decode_oid_bytes(ci[0].content) else {
+            return Vec::new();
+        };
+        if oid != "1.2.840.113549.1.7.2" && oid != "1.2.156.10197.6.1.4.2.2" {
+            return Vec::new();
+        }
+        let Some((inner, _)) = read_tlv(ci[1].content) else {
+            return Vec::new();
+        };
+        inner
+    } else {
+        // Some tools emit bare SignedData without outer ContentInfo.
+        outer
+    };
+    if sd_node.tag != SEQUENCE {
+        return Vec::new();
+    }
+    let fields = children(sd_node.content);
+    // SignedData ::= SEQUENCE { version INTEGER, digestAlgorithms SET, encapContentInfo SEQUENCE, certificates [0] IMPLICIT ... }
+    if fields.len() < 4 || fields[0].tag != INTEGER {
+        return Vec::new();
+    }
+    let mut certs = Vec::new();
+    for field in &fields[3..] {
+        if field.tag == 0xa0 {
+            for cert in children(field.content) {
+                if cert.tag == SEQUENCE {
+                    certs.push(cert.raw.to_vec());
+                }
+            }
+            break;
+        }
+    }
+    certs
+}
+
 /// Decode a GM/T 0010 (`1.2.156.10197.6.1.4.2.2`) or RFC 5652
 /// (`1.2.840.113549.1.7.2`) CMS `SignedData` structure.
 pub fn decode_cms_signed_data(der: &[u8]) -> Option<CmsSignedData> {

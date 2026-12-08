@@ -1,0 +1,14 @@
+[package]
+name = "ofd-trust"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Persistent OFD trust store and official NRCAC/ChinaTax root CA, operating CA, and CRL synchronization."
+
+[dependencies]
+ofd-core = { path = "../ofd-core" }
+reqwest = { version = "0.13.4", default-features = false, features = ["native-tls", "blocking", "json"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+url = "2"

@@ -1,4 +1,5 @@
 mod print;
+use ofd_trust as trust_store;
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -438,6 +439,8 @@ struct CertificateInfoDto {
     not_after: String,
     public_key_alg: String,
     self_signed: bool,
+    sha256_fingerprint: String,
+    is_ca: bool,
 }
 
 #[derive(Serialize)]
@@ -838,8 +841,132 @@ fn signature_parse_warnings(document: &ofd_core::model::Document) -> Vec<&str> {
         .collect()
 }
 
-fn load_trust_anchor_files(ca_paths: Option<Vec<String>>) -> Result<Vec<Vec<u8>>, String> {
-    let mut anchors = Vec::new();
+fn trust_store_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    app.path()
+        .app_data_dir()
+        .map(|dir| dir.join("trust-store"))
+        .map_err(|e| format!("无法定位应用数据目录：{e}"))
+}
+
+#[tauri::command]
+fn list_trust_anchors(
+    app: tauri::AppHandle,
+) -> Result<Vec<trust_store::StoredAnchorRecord>, String> {
+    let dir = trust_store_dir(&app)?;
+    trust_store::list_anchors(&dir)
+}
+
+#[tauri::command]
+fn import_trust_anchors(
+    paths: Vec<String>,
+    app: tauri::AppHandle,
+) -> Result<trust_store::ImportTrustAnchorsResult, String> {
+    let dir = trust_store_dir(&app)?;
+    let now = utc_now_string();
+    trust_store::import_anchor_files(&dir, &paths, &now)
+}
+
+#[tauri::command]
+fn toggle_trust_anchor(
+    fingerprint: String,
+    enabled: bool,
+    app: tauri::AppHandle,
+) -> Result<Vec<trust_store::StoredAnchorRecord>, String> {
+    let dir = trust_store_dir(&app)?;
+    trust_store::toggle_anchor(&dir, &fingerprint, enabled)
+}
+
+#[tauri::command]
+fn remove_trust_anchor(
+    fingerprint: String,
+    app: tauri::AppHandle,
+) -> Result<Vec<trust_store::StoredAnchorRecord>, String> {
+    let dir = trust_store_dir(&app)?;
+    trust_store::remove_anchor(&dir, &fingerprint)
+}
+
+#[tauri::command]
+fn list_crls(app: tauri::AppHandle) -> Result<Vec<trust_store::StoredCrlRecord>, String> {
+    let dir = trust_store_dir(&app)?;
+    trust_store::list_crls(&dir)
+}
+
+#[tauri::command]
+fn import_crls(
+    paths: Vec<String>,
+    app: tauri::AppHandle,
+) -> Result<trust_store::ImportCrlsResult, String> {
+    let dir = trust_store_dir(&app)?;
+    let now = utc_now_string();
+    trust_store::import_crl_files(&dir, &paths, &now)
+}
+
+#[tauri::command]
+fn toggle_crl(
+    fingerprint: String,
+    enabled: bool,
+    app: tauri::AppHandle,
+) -> Result<Vec<trust_store::StoredCrlRecord>, String> {
+    let dir = trust_store_dir(&app)?;
+    trust_store::toggle_crl(&dir, &fingerprint, enabled)
+}
+
+#[tauri::command]
+fn remove_crl(
+    fingerprint: String,
+    app: tauri::AppHandle,
+) -> Result<Vec<trust_store::StoredCrlRecord>, String> {
+    let dir = trust_store_dir(&app)?;
+    trust_store::remove_crl(&dir, &fingerprint)
+}
+
+#[tauri::command]
+fn get_trust_sync_state(app: tauri::AppHandle) -> Result<trust_store::TrustSyncState, String> {
+    let dir = trust_store_dir(&app)?;
+    Ok(trust_store::load_sync_state(&dir))
+}
+
+#[tauri::command]
+fn set_trust_auto_sync(
+    enabled: bool,
+    app: tauri::AppHandle,
+) -> Result<trust_store::TrustSyncState, String> {
+    let dir = trust_store_dir(&app)?;
+    trust_store::set_auto_sync_enabled(&dir, enabled)
+}
+
+#[tauri::command]
+async fn sync_trust_store(
+    request: Option<trust_store::SyncRequest>,
+    app: tauri::AppHandle,
+) -> Result<trust_store::SyncSummary, String> {
+    let dir = trust_store_dir(&app)?;
+    let req = request.unwrap_or_default();
+    let app_handle = app.clone();
+    let summary = tauri::async_runtime::spawn_blocking(move || {
+        trust_store::sync_official_trust_store(&dir, &req)
+    })
+    .await
+    .map_err(|e| format!("信任库同步任务异常：{e}"))??;
+    let _ = app_handle.emit("trust-store-synced", &summary);
+    Ok(summary)
+}
+
+fn load_effective_trust_material(
+    store_dir: Option<&Path>,
+    ca_paths: Option<Vec<String>>,
+) -> Result<trust_store::EffectiveTrustMaterial, String> {
+    let mut material = match store_dir {
+        Some(dir) => trust_store::load_effective_trust_material(dir, true),
+        None => trust_store::EffectiveTrustMaterial {
+            trust_anchors: ofd_core::sign::builtin_root_anchors()
+                .into_iter()
+                .chain(ofd_core::sign::builtin_app_ca_anchors())
+                .map(|b| b.der)
+                .collect(),
+            crls: Vec::new(),
+        },
+    };
     for raw_path in ca_paths.unwrap_or_default() {
         let trimmed = raw_path.trim();
         if trimmed.is_empty() {
@@ -849,21 +976,25 @@ fn load_trust_anchor_files(ca_paths: Option<Vec<String>>) -> Result<Vec<Vec<u8>>
             std::fs::read(trimmed).map_err(|e| format!("无法读取 CA 证书文件 {trimmed}：{e}"))?;
         let parsed = ofd_core::sign::parse_trust_anchors_pem_or_der(&bytes);
         if parsed.is_empty() {
-            return Err(format!("文件 {trimmed} 中未包含有效的 PEM/DER X.509 证书"));
+            return Err(format!(
+                "文件 {trimmed} 中未包含有效的 X.509 / PKCS#7 (.p7b) 证书"
+            ));
         }
-        anchors.extend(parsed);
+        material.trust_anchors.extend(parsed);
     }
-    Ok(anchors)
+    Ok(material)
 }
 
 #[tauri::command]
 async fn verify_document(
     ca_paths: Option<Vec<String>>,
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Vec<SignatureReportDto>, String> {
     let loaded = current_document(state.inner())?;
+    let store_dir = trust_store_dir(&app).ok();
     tauri::async_runtime::spawn_blocking(move || {
-        let trust_anchors = load_trust_anchor_files(ca_paths)?;
+        let material = load_effective_trust_material(store_dir.as_deref(), ca_paths)?;
         let document = loaded.document();
         let sig_warnings = signature_parse_warnings(document);
         if !sig_warnings.is_empty() {
@@ -876,7 +1007,8 @@ async fn verify_document(
             loaded.bytes.clone(),
             &document.signatures,
             ofd_core::sign::VerifyOptions {
-                trust_anchors,
+                trust_anchors: material.trust_anchors,
+                crls: material.crls,
                 ..Default::default()
             },
         )
@@ -892,12 +1024,14 @@ async fn export_verification_report(
     path: String,
     format: String,
     ca_paths: Option<Vec<String>>,
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
 ) -> Result<ExportResult, String> {
     let loaded = current_document(state.inner())?;
+    let store_dir = trust_store_dir(&app).ok();
     let output = PathBuf::from(path);
     tauri::async_runtime::spawn_blocking(move || {
-        let trust_anchors = load_trust_anchor_files(ca_paths)?;
+        let material = load_effective_trust_material(store_dir.as_deref(), ca_paths)?;
         let document = loaded.document();
         let sig_warnings = signature_parse_warnings(document);
         if !sig_warnings.is_empty() {
@@ -910,7 +1044,8 @@ async fn export_verification_report(
             loaded.bytes.clone(),
             &document.signatures,
             ofd_core::sign::VerifyOptions {
-                trust_anchors,
+                trust_anchors: material.trust_anchors,
+                crls: material.crls,
                 ..Default::default()
             },
         )
@@ -1946,6 +2081,7 @@ fn signature_report_to_dto(report: ofd_core::sign::SignatureReport) -> Signature
         .map(|s| map_crypto_status(s).0);
     let (trust_status, trust_detail) = match &report.trust_status {
         TrustStatus::TrustedByAnchor => ("trusted", None),
+        TrustStatus::CertRevoked(msg) => ("certRevoked", Some(msg.clone())),
         TrustStatus::UntrustedNoAnchor => ("untrustedNoAnchor", None),
         TrustStatus::CertInvalid(msg) => ("certInvalid", Some(msg.clone())),
         TrustStatus::NoCertificate => ("noCertificate", None),
@@ -1988,6 +2124,8 @@ fn signature_report_to_dto(report: ofd_core::sign::SignatureReport) -> Signature
             not_after: c.not_after,
             public_key_alg: c.public_key_alg,
             self_signed: c.self_signed,
+            sha256_fingerprint: c.sha256_fingerprint,
+            is_ca: c.is_ca,
         }),
         seal_info: report.seal_info.map(|s| SealMetadataDto {
             version: s.version,
@@ -2772,6 +2910,24 @@ pub fn run() {
         .setup(|app| {
             let menu = build_app_menu(app.handle())?;
             app.set_menu(menu)?;
+            // Non-blocking background auto-sync of official national roots,
+            // application CAs, and CRLs when due (>24h or first launch).
+            if let Ok(dir) = trust_store_dir(app.handle()) {
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    if trust_store::needs_auto_sync(
+                        &dir,
+                        trust_store::DEFAULT_AUTO_SYNC_INTERVAL_SECS,
+                    ) {
+                        if let Ok(summary) = trust_store::sync_official_trust_store(
+                            &dir,
+                            &trust_store::SyncRequest::default(),
+                        ) {
+                            let _ = handle.emit("trust-store-synced", &summary);
+                        }
+                    }
+                });
+            }
             Ok(())
         })
         .on_menu_event(|app, event| {
@@ -2787,6 +2943,17 @@ pub fn run() {
             search_document,
             verify_document,
             export_verification_report,
+            list_trust_anchors,
+            import_trust_anchors,
+            toggle_trust_anchor,
+            remove_trust_anchor,
+            list_crls,
+            import_crls,
+            toggle_crl,
+            remove_crl,
+            get_trust_sync_state,
+            set_trust_auto_sync,
+            sync_trust_store,
             export_pdf,
             cancel_export,
             print_document,

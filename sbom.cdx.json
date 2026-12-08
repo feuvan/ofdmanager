@@ -3452,6 +3452,32 @@
       ]
     },
     {
+      "bom-ref": "pkg:cargo/errno@0.3.15",
+      "type": "library",
+      "name": "errno",
+      "version": "0.3.15",
+      "scope": "required",
+      "purl": "pkg:cargo/errno@0.3.15",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
+        }
+      ],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Cross-platform interface to the `errno` variable.",
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/lambda-fairy/rust-errno"
+        }
+      ]
+    },
+    {
       "bom-ref": "pkg:cargo/event-listener-strategy@0.5.4",
       "type": "library",
       "name": "event-listener-strategy",
@@ -3904,6 +3930,32 @@
       ]
     },
     {
+      "bom-ref": "pkg:cargo/foreign-types-shared@0.1.1",
+      "type": "library",
+      "name": "foreign-types-shared",
+      "version": "0.1.1",
+      "scope": "required",
+      "purl": "pkg:cargo/foreign-types-shared@0.1.1",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "00b0228411908ca8685dba7fc2cdd70ec9990a6e753e89b6ac91a84c40fbaf4b"
+        }
+      ],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "An internal crate used by foreign-types",
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/sfackler/foreign-types"
+        }
+      ]
+    },
+    {
       "bom-ref": "pkg:cargo/foreign-types-shared@0.3.1",
       "type": "library",
       "name": "foreign-types-shared",
@@ -3922,6 +3974,32 @@
         }
       ],
       "description": "An internal crate used by foreign-types",
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/sfackler/foreign-types"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:cargo/foreign-types@0.3.2",
+      "type": "library",
+      "name": "foreign-types",
+      "version": "0.3.2",
+      "scope": "required",
+      "purl": "pkg:cargo/foreign-types@0.3.2",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "f6f339eb8adc052cd2ca78910fda869aefa38d22d5cb648e6485e4d3fc06f3b1"
+        }
+      ],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "A framework for Rust wrappers over C APIs",
       "externalReferences": [
         {
           "type": "vcs",
@@ -5236,6 +5314,36 @@
       ]
     },
     {
+      "bom-ref": "pkg:cargo/hyper-tls@0.6.0",
+      "type": "library",
+      "name": "hyper-tls",
+      "version": "0.6.0",
+      "scope": "required",
+      "purl": "pkg:cargo/hyper-tls@0.6.0",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "70206fc6890eaca9fde8a0bf71caa2ddfc9fe045ac9e5c70df101a7dbde866e0"
+        }
+      ],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Default TLS implementation for use with hyper",
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/hyperium/hyper-tls"
+        },
+        {
+          "type": "website",
+          "url": "https://hyper.rs"
+        }
+      ]
+    },
+    {
       "bom-ref": "pkg:cargo/hyper-util@0.1.20",
       "type": "library",
       "name": "hyper-util",
@@ -6270,6 +6378,32 @@
       ]
     },
     {
+      "bom-ref": "pkg:cargo/linux-raw-sys@0.12.1",
+      "type": "library",
+      "name": "linux-raw-sys",
+      "version": "0.12.1",
+      "scope": "required",
+      "purl": "pkg:cargo/linux-raw-sys@0.12.1",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
+        }
+      ],
+      "licenses": [
+        {
+          "expression": "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT"
+        }
+      ],
+      "description": "Generated bindings for Linux's userspace API",
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/sunfishcode/linux-raw-sys"
+        }
+      ]
+    },
+    {
       "bom-ref": "pkg:cargo/litemap@0.8.2",
       "type": "library",
       "name": "litemap",
@@ -6672,6 +6806,36 @@
         {
           "type": "vcs",
           "url": "https://github.com/tauri-apps/muda"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:cargo/native-tls@0.2.18",
+      "type": "library",
+      "name": "native-tls",
+      "version": "0.2.18",
+      "scope": "required",
+      "purl": "pkg:cargo/native-tls@0.2.18",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "465500e14ea162429d264d44189adc38b199b62b1c21eea9f69e4b73cb03bbf2"
+        }
+      ],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "A wrapper over a platform's native TLS implementation",
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/rust-native-tls/rust-native-tls"
+        },
+        {
+          "type": "website",
+          "url": "https://lib.rs/crates/native-tls"
         }
       ]
     },
@@ -7438,6 +7602,108 @@
         {
           "type": "vcs",
           "url": "https://github.com/polyfill-rs/once_cell_polyfill"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:cargo/openssl-macros@0.1.1",
+      "type": "library",
+      "name": "openssl-macros",
+      "version": "0.1.1",
+      "scope": "required",
+      "purl": "pkg:cargo/openssl-macros@0.1.1",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "a948666b637a0f465e8564c73e89d4dde00d72d4d473cc972f390fc3dcee7d9c"
+        }
+      ],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Internal macros used by the openssl crate."
+    },
+    {
+      "bom-ref": "pkg:cargo/openssl-probe@0.2.2",
+      "type": "library",
+      "name": "openssl-probe",
+      "version": "0.2.2",
+      "scope": "required",
+      "purl": "pkg:cargo/openssl-probe@0.2.2",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
+        }
+      ],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "A library for helping to find system-wide trust anchor (\"root\") certificate locations based on paths typically used by `openssl`.",
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/rustls/openssl-probe"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:cargo/openssl-sys@0.9.117",
+      "type": "library",
+      "name": "openssl-sys",
+      "version": "0.9.117",
+      "scope": "required",
+      "purl": "pkg:cargo/openssl-sys@0.9.117",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "b47e7e6bb2c38cd930d25a23b40fa52e068c10e85f3e03a7f5ba5aaca5713695"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "description": "FFI bindings to OpenSSL",
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/rust-openssl/rust-openssl"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:cargo/openssl@0.10.81",
+      "type": "library",
+      "name": "openssl",
+      "version": "0.10.81",
+      "scope": "required",
+      "purl": "pkg:cargo/openssl@0.10.81",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "77823a27f0babb03091cb9ed9ef80af3b39dbc82f97e8fa530374b7dafd87a45"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
+      "description": "OpenSSL bindings",
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/rust-openssl/rust-openssl"
         }
       ]
     },
@@ -8930,6 +9196,58 @@
       ]
     },
     {
+      "bom-ref": "pkg:cargo/rustix@1.1.6",
+      "type": "library",
+      "name": "rustix",
+      "version": "1.1.6",
+      "scope": "required",
+      "purl": "pkg:cargo/rustix@1.1.6",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
+        }
+      ],
+      "licenses": [
+        {
+          "expression": "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT"
+        }
+      ],
+      "description": "Safe Rust bindings to POSIX/Unix/Linux/Winsock-like syscalls",
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/bytecodealliance/rustix"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:cargo/rustls-pki-types@1.16.0",
+      "type": "library",
+      "name": "rustls-pki-types",
+      "version": "1.16.0",
+      "scope": "required",
+      "purl": "pkg:cargo/rustls-pki-types@1.16.0",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "102f35f7de7b06d8c61f1cff6592f5253e0dea431c74867aad5dfd70f44663fb"
+        }
+      ],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Shared types for the rustls PKI ecosystem",
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/rustls/pki-types"
+        }
+      ]
+    },
+    {
       "bom-ref": "pkg:cargo/rustversion@1.0.23",
       "type": "library",
       "name": "rustversion",
@@ -9004,6 +9322,34 @@
         {
           "type": "vcs",
           "url": "https://github.com/BurntSushi/same-file"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:cargo/schannel@0.1.30",
+      "type": "library",
+      "name": "schannel",
+      "version": "0.1.30",
+      "scope": "required",
+      "purl": "pkg:cargo/schannel@0.1.30",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "9cb23c424d8ee841bb4d813677ca237e2a610067d594fec130f87d6093495ab5"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "description": "Schannel bindings for rust, allowing SSL/TLS (e.g. https) without openssl",
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/steffengy/schannel-rs"
         }
       ]
     },
@@ -9124,6 +9470,66 @@
         {
           "type": "website",
           "url": "https://github.com/RustCrypto/formats/tree/master/sec1"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:cargo/security-framework-sys@2.17.0",
+      "type": "library",
+      "name": "security-framework-sys",
+      "version": "2.17.0",
+      "scope": "required",
+      "purl": "pkg:cargo/security-framework-sys@2.17.0",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "6ce2691df843ecc5d231c0b14ece2acc3efb62c0a398c7e1d875f3983ce020e3"
+        }
+      ],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Apple `Security.framework` low-level FFI bindings",
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/kornelski/rust-security-framework"
+        },
+        {
+          "type": "website",
+          "url": "https://lib.rs/crates/security-framework-sys"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:cargo/security-framework@3.7.0",
+      "type": "library",
+      "name": "security-framework",
+      "version": "3.7.0",
+      "scope": "required",
+      "purl": "pkg:cargo/security-framework@3.7.0",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "b7f4bc775c73d9a02cde8bf7b2ec4c9d12743edf609006c7facc23998404cd1d"
+        }
+      ],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Security.framework bindings for macOS and iOS",
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/kornelski/rust-security-framework"
+        },
+        {
+          "type": "website",
+          "url": "https://lib.rs/crates/security_framework"
         }
       ]
     },
@@ -10916,6 +11322,36 @@
       ]
     },
     {
+      "bom-ref": "pkg:cargo/tempfile@3.27.0",
+      "type": "library",
+      "name": "tempfile",
+      "version": "3.27.0",
+      "scope": "required",
+      "purl": "pkg:cargo/tempfile@3.27.0",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
+        }
+      ],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "A library for managing temporary files and directories.",
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/Stebalien/tempfile"
+        },
+        {
+          "type": "website",
+          "url": "https://stebalien.com/projects/tempfile-rs/"
+        }
+      ]
+    },
+    {
       "bom-ref": "pkg:cargo/tendril@0.5.1",
       "type": "library",
       "name": "tendril",
@@ -11288,6 +11724,38 @@
         {
           "type": "vcs",
           "url": "https://github.com/Soveu/tinyvec_macros"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:cargo/tokio-native-tls@0.3.1",
+      "type": "library",
+      "name": "tokio-native-tls",
+      "version": "0.3.1",
+      "scope": "required",
+      "purl": "pkg:cargo/tokio-native-tls@0.3.1",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "bbae76ab933c85776efabc971569dd6119c580d8f5d448769dec1764bf796ef2"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "description": "An implementation of TLS/SSL streams for Tokio using native-tls giving an implementation of TLS for nonblocking I/O streams.",
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/tokio-rs/tls"
+        },
+        {
+          "type": "website",
+          "url": "https://tokio.rs"
         }
       ]
     },
@@ -12140,6 +12608,32 @@
         {
           "type": "vcs",
           "url": "https://github.com/uuid-rs/uuid"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:cargo/vcpkg@0.2.15",
+      "type": "library",
+      "name": "vcpkg",
+      "version": "0.2.15",
+      "scope": "required",
+      "purl": "pkg:cargo/vcpkg@0.2.15",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
+        }
+      ],
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "A library to find native dependencies in a vcpkg tree at build time in order to be used in Cargo build scripts.",
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/mcgoo/vcpkg-rs"
         }
       ]
     },
@@ -24099,6 +24593,22 @@
       "description": "Native macOS Quick Look renderer for OFD files: image-based preview PDF and thumbnail PNG behind a frozen C ABI."
     },
     {
+      "bom-ref": "workspace:cargo:ofd-trust@0.5.0",
+      "type": "library",
+      "name": "ofd-trust",
+      "version": "0.5.0",
+      "scope": "required",
+      "group": "ofdmanager",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "description": "Persistent OFD trust store and official NRCAC/ChinaTax root CA, operating CA, and CRL synchronization."
+    },
+    {
       "bom-ref": "workspace:npm:ofd-manager-desktop@0.5.0",
       "type": "application",
       "group": "ofdmanager",
@@ -24148,6 +24658,7 @@
         "workspace:cargo:ofd-desktop@0.5.0",
         "workspace:cargo:ofd-pdf@0.5.0",
         "workspace:cargo:ofd-quicklook@0.5.0",
+        "workspace:cargo:ofd-trust@0.5.0",
         "workspace:npm:ofd-manager-desktop@0.5.0"
       ]
     },
@@ -24953,6 +25464,13 @@
       ]
     },
     {
+      "ref": "pkg:cargo/errno@0.3.15",
+      "dependsOn": [
+        "pkg:cargo/libc@0.2.186",
+        "pkg:cargo/windows-sys@0.59.0"
+      ]
+    },
+    {
       "ref": "pkg:cargo/event-listener-strategy@0.5.4",
       "dependsOn": [
         "pkg:cargo/event-listener@5.4.2",
@@ -25053,8 +25571,18 @@
       ]
     },
     {
+      "ref": "pkg:cargo/foreign-types-shared@0.1.1",
+      "dependsOn": []
+    },
+    {
       "ref": "pkg:cargo/foreign-types-shared@0.3.1",
       "dependsOn": []
+    },
+    {
+      "ref": "pkg:cargo/foreign-types@0.3.2",
+      "dependsOn": [
+        "pkg:cargo/foreign-types-shared@0.1.1"
+      ]
     },
     {
       "ref": "pkg:cargo/foreign-types@0.5.0",
@@ -25072,7 +25600,8 @@
     {
       "ref": "pkg:cargo/futures-channel@0.3.33",
       "dependsOn": [
-        "pkg:cargo/futures-core@0.3.33"
+        "pkg:cargo/futures-core@0.3.33",
+        "pkg:cargo/futures-sink@0.3.33"
       ]
     },
     {
@@ -25432,6 +25961,19 @@
       ]
     },
     {
+      "ref": "pkg:cargo/hyper-tls@0.6.0",
+      "dependsOn": [
+        "pkg:cargo/bytes@1.12.1",
+        "pkg:cargo/http-body-util@0.1.4",
+        "pkg:cargo/hyper-util@0.1.20",
+        "pkg:cargo/hyper@1.11.0",
+        "pkg:cargo/native-tls@0.2.18",
+        "pkg:cargo/tokio-native-tls@0.3.1",
+        "pkg:cargo/tokio@1.54.1",
+        "pkg:cargo/tower-service@0.3.3"
+      ]
+    },
+    {
       "ref": "pkg:cargo/hyper-util@0.1.20",
       "dependsOn": [
         "pkg:cargo/base64@0.22.1",
@@ -25725,6 +26267,10 @@
       "dependsOn": []
     },
     {
+      "ref": "pkg:cargo/linux-raw-sys@0.12.1",
+      "dependsOn": []
+    },
+    {
       "ref": "pkg:cargo/litemap@0.8.2",
       "dependsOn": []
     },
@@ -25843,6 +26389,20 @@
         "pkg:cargo/serde@1.0.229",
         "pkg:cargo/thiserror@2.0.18",
         "pkg:cargo/windows-sys@0.61.2"
+      ]
+    },
+    {
+      "ref": "pkg:cargo/native-tls@0.2.18",
+      "dependsOn": [
+        "pkg:cargo/libc@0.2.186",
+        "pkg:cargo/log@0.4.32",
+        "pkg:cargo/openssl-probe@0.2.2",
+        "pkg:cargo/openssl-sys@0.9.117",
+        "pkg:cargo/openssl@0.10.81",
+        "pkg:cargo/schannel@0.1.30",
+        "pkg:cargo/security-framework-sys@2.17.0",
+        "pkg:cargo/security-framework@3.7.0",
+        "pkg:cargo/tempfile@3.27.0"
       ]
     },
     {
@@ -26065,6 +26625,38 @@
     {
       "ref": "pkg:cargo/once_cell_polyfill@1.70.2",
       "dependsOn": []
+    },
+    {
+      "ref": "pkg:cargo/openssl-macros@0.1.1",
+      "dependsOn": [
+        "pkg:cargo/proc-macro2@1.0.106",
+        "pkg:cargo/quote@1.0.45",
+        "pkg:cargo/syn@2.0.117"
+      ]
+    },
+    {
+      "ref": "pkg:cargo/openssl-probe@0.2.2",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:cargo/openssl-sys@0.9.117",
+      "dependsOn": [
+        "pkg:cargo/cc@1.4.0",
+        "pkg:cargo/libc@0.2.186",
+        "pkg:cargo/pkg-config@0.3.34",
+        "pkg:cargo/vcpkg@0.2.15"
+      ]
+    },
+    {
+      "ref": "pkg:cargo/openssl@0.10.81",
+      "dependsOn": [
+        "pkg:cargo/bitflags@2.13.0",
+        "pkg:cargo/cfg-if@1.0.4",
+        "pkg:cargo/foreign-types@0.3.2",
+        "pkg:cargo/libc@0.2.186",
+        "pkg:cargo/openssl-macros@0.1.1",
+        "pkg:cargo/openssl-sys@0.9.117"
+      ]
     },
     {
       "ref": "pkg:cargo/option-ext@0.2.0",
@@ -26403,20 +26995,25 @@
       "dependsOn": [
         "pkg:cargo/base64@0.22.1",
         "pkg:cargo/bytes@1.12.1",
+        "pkg:cargo/futures-channel@0.3.33",
         "pkg:cargo/futures-core@0.3.33",
         "pkg:cargo/futures-util@0.3.33",
         "pkg:cargo/http-body-util@0.1.4",
         "pkg:cargo/http-body@1.1.0",
         "pkg:cargo/http@1.5.0",
+        "pkg:cargo/hyper-tls@0.6.0",
         "pkg:cargo/hyper-util@0.1.20",
         "pkg:cargo/hyper@1.11.0",
         "pkg:cargo/js-sys@0.3.103",
         "pkg:cargo/log@0.4.32",
+        "pkg:cargo/native-tls@0.2.18",
         "pkg:cargo/percent-encoding@2.3.2",
         "pkg:cargo/pin-project-lite@0.2.19",
+        "pkg:cargo/rustls-pki-types@1.16.0",
         "pkg:cargo/serde@1.0.229",
         "pkg:cargo/serde_json@1.0.157",
         "pkg:cargo/sync_wrapper@1.0.2",
+        "pkg:cargo/tokio-native-tls@0.3.1",
         "pkg:cargo/tokio-util@0.7.19",
         "pkg:cargo/tokio@1.54.1",
         "pkg:cargo/tower-http@0.6.11",
@@ -26475,6 +27072,22 @@
       ]
     },
     {
+      "ref": "pkg:cargo/rustix@1.1.6",
+      "dependsOn": [
+        "pkg:cargo/bitflags@2.13.0",
+        "pkg:cargo/errno@0.3.15",
+        "pkg:cargo/libc@0.2.186",
+        "pkg:cargo/linux-raw-sys@0.12.1",
+        "pkg:cargo/windows-sys@0.59.0"
+      ]
+    },
+    {
+      "ref": "pkg:cargo/rustls-pki-types@1.16.0",
+      "dependsOn": [
+        "pkg:cargo/zeroize@1.9.2"
+      ]
+    },
+    {
       "ref": "pkg:cargo/rustversion@1.0.23",
       "dependsOn": []
     },
@@ -26486,6 +27099,12 @@
       "ref": "pkg:cargo/same-file@1.0.6",
       "dependsOn": [
         "pkg:cargo/winapi-util@0.1.11"
+      ]
+    },
+    {
+      "ref": "pkg:cargo/schannel@0.1.30",
+      "dependsOn": [
+        "pkg:cargo/windows-sys@0.61.2"
       ]
     },
     {
@@ -26522,6 +27141,23 @@
         "pkg:cargo/hybrid-array@0.4.14",
         "pkg:cargo/subtle@2.6.1",
         "pkg:cargo/zeroize@1.9.2"
+      ]
+    },
+    {
+      "ref": "pkg:cargo/security-framework-sys@2.17.0",
+      "dependsOn": [
+        "pkg:cargo/core-foundation-sys@0.8.7",
+        "pkg:cargo/libc@0.2.186"
+      ]
+    },
+    {
+      "ref": "pkg:cargo/security-framework@3.7.0",
+      "dependsOn": [
+        "pkg:cargo/bitflags@2.13.0",
+        "pkg:cargo/core-foundation-sys@0.8.7",
+        "pkg:cargo/core-foundation@0.10.1",
+        "pkg:cargo/libc@0.2.186",
+        "pkg:cargo/security-framework-sys@2.17.0"
       ]
     },
     {
@@ -27192,6 +27828,16 @@
       ]
     },
     {
+      "ref": "pkg:cargo/tempfile@3.27.0",
+      "dependsOn": [
+        "pkg:cargo/fastrand@2.5.0",
+        "pkg:cargo/getrandom@0.3.4",
+        "pkg:cargo/once_cell@1.21.4",
+        "pkg:cargo/rustix@1.1.6",
+        "pkg:cargo/windows-sys@0.59.0"
+      ]
+    },
+    {
       "ref": "pkg:cargo/tendril@0.5.1",
       "dependsOn": [
         "pkg:cargo/new_debug_unreachable@1.0.6"
@@ -27294,6 +27940,13 @@
     {
       "ref": "pkg:cargo/tinyvec_macros@0.1.1",
       "dependsOn": []
+    },
+    {
+      "ref": "pkg:cargo/tokio-native-tls@0.3.1",
+      "dependsOn": [
+        "pkg:cargo/native-tls@0.2.18",
+        "pkg:cargo/tokio@1.54.1"
+      ]
     },
     {
       "ref": "pkg:cargo/tokio-util@0.7.19",
@@ -27490,6 +28143,10 @@
         "pkg:cargo/serde_core@1.0.229",
         "pkg:cargo/wasm-bindgen@0.2.126"
       ]
+    },
+    {
+      "ref": "pkg:cargo/vcpkg@0.2.15",
+      "dependsOn": []
     },
     {
       "ref": "pkg:cargo/version-compare@0.2.1",
@@ -30111,7 +30768,8 @@
         "pkg:cargo/serde@1.0.229",
         "pkg:cargo/serde_json@1.0.157",
         "workspace:cargo:ofd-core@0.5.0",
-        "workspace:cargo:ofd-pdf@0.5.0"
+        "workspace:cargo:ofd-pdf@0.5.0",
+        "workspace:cargo:ofd-trust@0.5.0"
       ]
     },
     {
@@ -30153,7 +30811,8 @@
         "pkg:cargo/tauri-plugin-dialog@2.9.0",
         "pkg:cargo/tauri@2.13.0",
         "workspace:cargo:ofd-core@0.5.0",
-        "workspace:cargo:ofd-pdf@0.5.0"
+        "workspace:cargo:ofd-pdf@0.5.0",
+        "workspace:cargo:ofd-trust@0.5.0"
       ]
     },
     {
@@ -30178,6 +30837,17 @@
         "pkg:cargo/fontdb@0.24.0",
         "pkg:cargo/image@0.25.10",
         "pkg:cargo/printpdf@0.12.5",
+        "workspace:cargo:ofd-core@0.5.0"
+      ]
+    },
+    {
+      "ref": "workspace:cargo:ofd-trust@0.5.0",
+      "dependsOn": [
+        "pkg:cargo/reqwest@0.13.4",
+        "pkg:cargo/serde@1.0.229",
+        "pkg:cargo/serde_json@1.0.157",
+        "pkg:cargo/sha2@0.10.9",
+        "pkg:cargo/url@2.5.9",
         "workspace:cargo:ofd-core@0.5.0"
       ]
     },
