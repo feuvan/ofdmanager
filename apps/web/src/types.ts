@@ -100,6 +100,13 @@ export interface CertInfo {
   sha256Fingerprint: string;
 }
 
+export interface CertChainNode {
+  cert: CertInfo;
+  isTrustAnchor: boolean;
+  issuerVerified: boolean;
+  revokedReason: string | null;
+}
+
 export interface RefReport {
   fileRef: string;
   method: string;
@@ -142,6 +149,7 @@ export interface SignatureReport {
   validityWarnings: string[];
   uncoveredFiles: string[];
   signerCert: CertInfo | null;
+  certChain?: CertChainNode[];
   sealName: string | null;
   references: RefReport[];
 }

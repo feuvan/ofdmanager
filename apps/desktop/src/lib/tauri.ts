@@ -224,6 +224,13 @@ export interface CertificateInfo {
   isCa: boolean;
 }
 
+export interface CertChainNode {
+  cert: CertificateInfo;
+  isTrustAnchor: boolean;
+  issuerVerified: boolean;
+  revokedReason: string | null;
+}
+
 export type AnchorCategory = "root" | "appCa";
 export type TrustOrigin = "builtin" | "synced" | "manual";
 
@@ -352,6 +359,7 @@ export interface SignatureReport {
   validityWarnings: string[];
   uncoveredFiles: string[];
   signerCert: CertificateInfo | null;
+  certChain?: CertChainNode[];
   sealInfo: SealMetadata | null;
   references: ReferenceReport[];
 }

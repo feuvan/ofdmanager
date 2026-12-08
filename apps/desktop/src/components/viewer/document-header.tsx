@@ -3,6 +3,7 @@ import {
   FileDown,
   FileText,
   FolderOpen,
+  Languages,
   Layers,
   LoaderCircle,
   PanelRightClose,
@@ -17,6 +18,7 @@ import {
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { useI18nStore, useT } from "@/lib/i18n";
 import { useViewerStore } from "@/stores/viewer-store";
 
 export function DocumentHeader() {
@@ -38,6 +40,9 @@ export function DocumentHeader() {
   );
   const toggleSidebar = useViewerStore((state) => state.toggleSidebar);
   const toggleInspector = useViewerStore((state) => state.toggleInspector);
+  const locale = useI18nStore((state) => state.locale);
+  const toggleLocale = useI18nStore((state) => state.toggleLocale);
+  const t = useT();
 
   const renderSignatureBadge = () => {
     if (!document || document.signatureCount === 0) {
@@ -47,19 +52,22 @@ export function DocumentHeader() {
       return (
         <Badge variant="outline" className="mr-2 hidden xl:inline-flex">
           <ShieldQuestion className="size-3" />
-          检测到 {document.signatureCount} 个签名（未验签）
+          {t.sigUnverified(document.signatureCount)}
         </Badge>
       );
     }
     const allIntegrity = verification.every((r) => r.integrityOk);
     const allCrypto = verification.every((r) => r.cryptoStatus === "verified");
+    const anyRevoked = verification.some(
+      (r) => r.trustStatus === "certRevoked",
+    );
     const allTrusted = verification.every((r) => r.trustStatus === "trusted");
 
-    if (!allIntegrity || !allCrypto) {
+    if (!allIntegrity || !allCrypto || anyRevoked) {
       return (
         <Badge variant="destructive" className="mr-2 hidden xl:inline-flex">
           <ShieldAlert className="size-3" />
-          签名校验异常
+          {t.sigInvalid}
         </Badge>
       );
     }
@@ -67,14 +75,14 @@ export function DocumentHeader() {
       return (
         <Badge variant="success" className="mr-2 hidden xl:inline-flex">
           <FileCheck2 className="size-3" />
-          签名与证书链有效
+          {t.sigTrusted}
         </Badge>
       );
     }
     return (
       <Badge variant="warning" className="mr-2 hidden xl:inline-flex">
         <FileCheck2 className="size-3" />
-        数学有效 · 未核验 CA
+        {t.sigUntrustedCa}
       </Badge>
     );
   };
@@ -86,8 +94,10 @@ export function DocumentHeader() {
           variant="ghost"
           size="icon"
           onClick={toggleSidebar}
-          aria-label={sidebarOpen ? "收起导航栏" : "展开导航栏"}
-          title={sidebarOpen ? "收起导航栏" : "展开导航栏"}
+          aria-label={
+            sidebarOpen ? t.toggleSidebarCollapse : t.toggleSidebarExpand
+          }
+          title={sidebarOpen ? t.toggleSidebarCollapse : t.toggleSidebarExpand}
         >
           {sidebarOpen ? <SidebarClose /> : <SidebarOpen />}
         </Button>
@@ -100,7 +110,7 @@ export function DocumentHeader() {
           className="bg-background/60"
         >
           <FolderOpen />
-          打开
+          {t.open}
         </Button>
         <Button
           size="sm"
@@ -108,17 +118,17 @@ export function DocumentHeader() {
           disabled={!document || exporting}
         >
           <FileDown />
-          {exporting ? "导出中" : "导出 PDF"}
+          {exporting ? t.exporting : t.exportPdf}
         </Button>
         <Button
           variant="outline"
           size="sm"
           onClick={() => openBatchQueue()}
           className="hidden bg-background/60 md:inline-flex"
-          title="批量转换队列 (Cmd+Shift+B)"
+          title={t.batchTooltip}
         >
           <Layers />
-          {batchRunning ? "批量转换中" : "批量"}
+          {batchRunning ? t.batchRunning : t.batch}
         </Button>
       </div>
 
@@ -139,8 +149,11 @@ export function DocumentHeader() {
           </div>
           <p className="mt-0.5 truncate text-[11px] text-muted-foreground">
             {document
-              ? `${document.pageCount} 页 · ${document.author ?? document.creator ?? "未知创建者"}`
-              : "安全、准确地阅读与交付 OFD 版式文档"}
+              ? t.pagesCreator(
+                  document.pageCount,
+                  document.author ?? document.creator ?? t.unknownCreator,
+                )
+              : t.appTagline}
           </p>
         </div>
       </div>
@@ -149,11 +162,22 @@ export function DocumentHeader() {
         {renderSignatureBadge()}
         <Button
           variant="ghost"
+          size="sm"
+          onClick={toggleLocale}
+          aria-label={t.switchLanguage}
+          title={t.switchLanguage}
+          className="px-2 font-mono text-[11px]"
+        >
+          <Languages className="size-3.5" />
+          {locale === "zh-CN" ? "EN" : "中"}
+        </Button>
+        <Button
+          variant="ghost"
           size="icon"
           onClick={openSearch}
           disabled={!document}
-          aria-label="在文档中查找"
-          title="在文档中查找 (Cmd+F)"
+          aria-label={t.searchTooltip}
+          title={t.searchTooltip}
         >
           <Search />
         </Button>
@@ -162,8 +186,8 @@ export function DocumentHeader() {
           size="icon"
           onClick={() => void printCurrentDocument()}
           disabled={!document || printing}
-          aria-label="打印文档"
-          title="1:1 原寸打印 (Cmd+P)"
+          aria-label={t.printTooltip}
+          title={t.printTooltip}
         >
           {printing ? <LoaderCircle className="animate-spin" /> : <Printer />}
         </Button>
@@ -171,8 +195,12 @@ export function DocumentHeader() {
           variant="ghost"
           size="icon"
           onClick={toggleInspector}
-          aria-label={inspectorOpen ? "收起检查器" : "展开检查器"}
-          title={inspectorOpen ? "收起检查器" : "展开检查器"}
+          aria-label={
+            inspectorOpen ? t.toggleInspectorCollapse : t.toggleInspectorExpand
+          }
+          title={
+            inspectorOpen ? t.toggleInspectorCollapse : t.toggleInspectorExpand
+          }
         >
           {inspectorOpen ? <PanelRightClose /> : <PanelRightOpen />}
         </Button>

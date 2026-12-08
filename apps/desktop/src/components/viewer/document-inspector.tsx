@@ -311,6 +311,60 @@ function SignatureCard({ report }: { report: SignatureReport }) {
               </p>
             </div>
           )}
+          {report.certChain && report.certChain.length > 0 && (
+            <div className="space-y-1.5 rounded-lg bg-background/70 p-2">
+              <p className="font-medium">
+                证书信任链（{report.certChain.length} 级）
+              </p>
+              <div className="space-y-1.5">
+                {report.certChain.map((node, hopIdx) => (
+                  <div
+                    key={`${node.cert.sha256Fingerprint}-${hopIdx}`}
+                    style={{ paddingLeft: `${hopIdx * 10}px` }}
+                    className="flex items-start gap-1.5"
+                  >
+                    <span className="mt-0.5 shrink-0 font-mono text-[10px] text-muted-foreground">
+                      {hopIdx === 0 ? "•" : "↳"}
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-1">
+                        <span className="truncate font-medium">
+                          {node.cert.subjectCn ??
+                            node.cert.subjectOrg ??
+                            "未知证书"}
+                        </span>
+                        {node.isTrustAnchor && (
+                          <span className="rounded bg-emerald-500/15 px-1 py-0.5 text-[9px] font-medium text-emerald-700 dark:text-emerald-300">
+                            受信任 CA
+                          </span>
+                        )}
+                        {node.revokedReason && (
+                          <span className="rounded bg-destructive/15 px-1 py-0.5 text-[9px] font-medium text-destructive">
+                            已吊销
+                          </span>
+                        )}
+                        {!node.revokedReason && node.issuerVerified && (
+                          <span className="rounded bg-muted px-1 py-0.5 text-[9px] text-muted-foreground">
+                            签名已校验
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-[10px] text-muted-foreground">
+                        {node.cert.publicKeyAlg} ·{" "}
+                        {node.cert.notBefore.slice(0, 10)} ~{" "}
+                        {node.cert.notAfter.slice(0, 10)}
+                      </p>
+                      {node.revokedReason && (
+                        <p className="text-[10px] text-destructive">
+                          {node.revokedReason}
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
           <div>
             <p className="mb-1 font-medium text-muted-foreground">
               受保护文件 ({report.references.length})

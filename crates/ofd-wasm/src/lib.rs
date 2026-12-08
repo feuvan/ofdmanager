@@ -159,6 +159,15 @@ struct CertInfoDto {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+struct CertChainNodeDto {
+    cert: CertInfoDto,
+    is_trust_anchor: bool,
+    issuer_verified: bool,
+    revoked_reason: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct RefReportDto {
     file_ref: String,
     method: String,
@@ -185,6 +194,7 @@ struct SignatureReportDto {
     validity_warnings: Vec<String>,
     uncovered_files: Vec<String>,
     signer_cert: Option<CertInfoDto>,
+    cert_chain: Vec<CertChainNodeDto>,
     seal_name: Option<String>,
     references: Vec<RefReportDto>,
 }
@@ -320,6 +330,26 @@ fn map_signature_report(r: SignatureReport) -> SignatureReportDto {
             public_key_alg: c.public_key_alg,
             sha256_fingerprint: c.sha256_fingerprint,
         }),
+        cert_chain: r
+            .cert_chain
+            .into_iter()
+            .map(|n| CertChainNodeDto {
+                cert: CertInfoDto {
+                    subject_cn: n.cert.subject_cn,
+                    subject_org: n.cert.subject_org,
+                    issuer_cn: n.cert.issuer_cn,
+                    issuer_org: n.cert.issuer_org,
+                    serial_hex: n.cert.serial_hex,
+                    not_before: n.cert.not_before,
+                    not_after: n.cert.not_after,
+                    public_key_alg: n.cert.public_key_alg,
+                    sha256_fingerprint: n.cert.sha256_fingerprint,
+                },
+                is_trust_anchor: n.is_trust_anchor,
+                issuer_verified: n.issuer_verified,
+                revoked_reason: n.revoked_reason,
+            })
+            .collect(),
         seal_name: r.seal_info.and_then(|s| s.name),
         references: r
             .references

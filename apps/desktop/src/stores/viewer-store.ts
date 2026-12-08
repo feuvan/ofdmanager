@@ -45,12 +45,29 @@ import {
   type TrustSyncSummary,
 } from "@/lib/tauri";
 
+import {
+  clearUnpinnedRecents,
+  loadRecentFiles,
+  removeRecentFile,
+  toggleRecentPin,
+  upsertRecentFile,
+  type RecentFileRecord,
+} from "@/lib/recents";
+
 export const MIN_ZOOM = 0.4;
 export const MAX_ZOOM = 3;
 export const ZOOM_STEP = 0.1;
 
 export type FitMode = "page" | "width" | null;
 export type SidebarView = "pages" | "outline";
+
+export interface DocumentTab {
+  path: string;
+  fileName: string;
+  pageIndex: number;
+  zoom: number;
+  fitMode: FitMode;
+}
 
 export function clampZoom(zoom: number) {
   return Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, zoom));
@@ -68,6 +85,9 @@ export interface BatchQueueItem {
 
 interface ViewerState {
   document: DocumentSummary | null;
+  tabs: DocumentTab[];
+  activeTabPath: string | null;
+  recentFiles: RecentFileRecord[];
   pageIndex: number;
   zoom: number;
   fitScale: number;
@@ -123,6 +143,11 @@ interface ViewerState {
   // Actions
   initialize: () => Promise<void>;
   openPath: (path: string) => Promise<void>;
+  switchTab: (path: string) => Promise<void>;
+  closeTab: (path: string) => Promise<void>;
+  togglePinRecent: (path: string) => void;
+  removeRecent: (path: string) => void;
+  clearRecents: () => void;
   switchDocumentView: (
     docIndex: number,
     versionId: string | null,
@@ -234,6 +259,9 @@ function nextJobId(prefix: string) {
 
 export const useViewerStore = create<ViewerState>((set, get) => ({
   document: null,
+  tabs: [],
+  activeTabPath: null,
+  recentFiles: loadRecentFiles(),
   pageIndex: 0,
   zoom: 1,
   fitScale: 1,
@@ -315,13 +343,36 @@ export const useViewerStore = create<ViewerState>((set, get) => ({
     }
   },
 
+  togglePinRecent: (path) =>
+    set((state) => ({ recentFiles: toggleRecentPin(state.recentFiles, path) })),
+  removeRecent: (path) =>
+    set((state) => ({ recentFiles: removeRecentFile(state.recentFiles, path) })),
+  clearRecents: () =>
+    set((state) => ({ recentFiles: clearUnpinnedRecents(state.recentFiles) })),
+
   initialize: async () => {
     const generation = ++operationGeneration;
     try {
       const document = await openLaunchDocument();
       if (document && generation === operationGeneration) {
+        const nextRecents = upsertRecentFile(get().recentFiles, {
+          path: document.filePath,
+          fileName: document.fileName,
+          pageCount: document.pageCount,
+        });
         set({
           document,
+          tabs: [
+            {
+              path: document.filePath,
+              fileName: document.fileName,
+              pageIndex: 0,
+              zoom: 1,
+              fitMode: "page",
+            },
+          ],
+          activeTabPath: document.filePath,
+          recentFiles: nextRecents,
           pageIndex: 0,
           zoom: 1,
           fitScale: 1,
@@ -339,8 +390,25 @@ export const useViewerStore = create<ViewerState>((set, get) => ({
   openPath: async (path) => {
     const generation = ++operationGeneration;
     ++searchGeneration;
+    const prevState = get();
+    // Snapshot outgoing tab view state before switching.
+    const snapshottedTabs = prevState.activeTabPath
+      ? prevState.tabs.map((tab) =>
+          tab.path === prevState.activeTabPath
+            ? {
+                ...tab,
+                pageIndex: prevState.pageIndex,
+                zoom: prevState.zoom,
+                fitMode: prevState.fitMode,
+              }
+            : tab,
+        )
+      : prevState.tabs;
+    const existingTab = snapshottedTabs.find((tab) => tab.path === path);
+
     set({
       loading: true,
+      tabs: snapshottedTabs,
       verifying: false,
       verification: null,
       searchHits: [],
@@ -354,12 +422,47 @@ export const useViewerStore = create<ViewerState>((set, get) => ({
       if (generation !== operationGeneration) {
         return;
       }
+      const restoredPage = existingTab
+        ? Math.min(Math.max(0, existingTab.pageIndex), Math.max(0, document.pageCount - 1))
+        : 0;
+      const restoredZoom = existingTab?.zoom ?? 1;
+      const restoredFitMode = existingTab ? existingTab.fitMode : "page";
+      const nextTabs = existingTab
+        ? snapshottedTabs.map((tab) =>
+            tab.path === path
+              ? {
+                  ...tab,
+                  fileName: document.fileName,
+                  pageIndex: restoredPage,
+                  zoom: restoredZoom,
+                  fitMode: restoredFitMode,
+                }
+              : tab,
+          )
+        : [
+            ...snapshottedTabs,
+            {
+              path: document.filePath,
+              fileName: document.fileName,
+              pageIndex: 0,
+              zoom: 1,
+              fitMode: "page" as FitMode,
+            },
+          ];
+      const nextRecents = upsertRecentFile(get().recentFiles, {
+        path: document.filePath,
+        fileName: document.fileName,
+        pageCount: document.pageCount,
+      });
       set({
         document,
-        pageIndex: 0,
-        zoom: 1,
+        tabs: nextTabs,
+        activeTabPath: document.filePath,
+        recentFiles: nextRecents,
+        pageIndex: restoredPage,
+        zoom: restoredZoom,
         fitScale: 1,
-        fitMode: "page",
+        fitMode: restoredFitMode,
         exportResult: null,
         loading: false,
       });
@@ -371,13 +474,73 @@ export const useViewerStore = create<ViewerState>((set, get) => ({
     }
   },
 
-  closeDocument: async () => {
+  switchTab: async (path) => {
+    if (get().activeTabPath === path && get().document?.filePath === path) {
+      return;
+    }
+    await get().openPath(path);
+  },
+
+  closeTab: async (path) => {
+    const state = get();
+    const idx = state.tabs.findIndex((t) => t.path === path);
+    if (idx === -1) {
+      await state.closeDocument();
+      return;
+    }
+    const remaining = state.tabs.filter((t) => t.path !== path);
+    if (state.activeTabPath !== path) {
+      set({ tabs: remaining });
+      return;
+    }
+    if (remaining.length > 0) {
+      const nextTarget = remaining[Math.min(idx, remaining.length - 1)];
+      set({ tabs: remaining, activeTabPath: null });
+      await get().openPath(nextTarget.path);
+      return;
+    }
     ++operationGeneration;
     ++searchGeneration;
     try {
       await closeDocumentCommand();
       set({
         document: null,
+        tabs: [],
+        activeTabPath: null,
+        pageIndex: 0,
+        zoom: 1,
+        fitScale: 1,
+        fitMode: "page",
+        verifying: false,
+        verification: null,
+        searchOpen: false,
+        searchQuery: "",
+        searchHits: [],
+        activeHitIndex: -1,
+        searching: false,
+        exportDialogOpen: false,
+        exportResult: null,
+        error: null,
+      });
+    } catch (error) {
+      set({ error: errorMessage(error) });
+    }
+  },
+
+  closeDocument: async () => {
+    const active = get().activeTabPath;
+    if (active) {
+      await get().closeTab(active);
+      return;
+    }
+    ++operationGeneration;
+    ++searchGeneration;
+    try {
+      await closeDocumentCommand();
+      set({
+        document: null,
+        tabs: [],
+        activeTabPath: null,
         pageIndex: 0,
         zoom: 1,
         fitScale: 1,

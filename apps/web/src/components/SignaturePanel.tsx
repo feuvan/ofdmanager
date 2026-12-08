@@ -387,6 +387,57 @@ export function SignaturePanel({
                       </div>
                     )}
 
+                    {/* Multi-hop certificate chain tree */}
+                    {report.certChain && report.certChain.length > 0 && (
+                      <div className="mt-2.5 rounded border border-stone-200/80 bg-stone-50/70 p-2 text-[11px] dark:border-stone-800 dark:bg-stone-900/60">
+                        <div className="mb-1.5 font-medium text-stone-700 dark:text-stone-300">
+                          证书信任链（{report.certChain.length} 级）
+                        </div>
+                        <div className="space-y-1.5">
+                          {report.certChain.map((node, hopIdx) => (
+                            <div
+                              key={`${node.cert.sha256Fingerprint}-${hopIdx}`}
+                              style={{ paddingLeft: `${hopIdx * 10}px` }}
+                              className="flex items-start gap-1.5"
+                            >
+                              <span className="mt-0.5 shrink-0 font-mono text-[10px] text-stone-400">
+                                {hopIdx === 0 ? "•" : "↳"}
+                              </span>
+                              <div className="min-w-0 flex-1">
+                                <div className="flex flex-wrap items-center gap-1">
+                                  <span className="truncate font-medium text-stone-800 dark:text-stone-200">
+                                    {node.cert.subjectCn ||
+                                      node.cert.subjectOrg ||
+                                      "未知证书"}
+                                  </span>
+                                  {node.isTrustAnchor && (
+                                    <span className="rounded bg-emerald-100 px-1 py-0.2 text-[9px] font-medium text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300">
+                                      信任锚
+                                    </span>
+                                  )}
+                                  {node.revokedReason && (
+                                    <span className="rounded bg-red-100 px-1 py-0.2 text-[9px] font-medium text-red-700 dark:bg-red-950 dark:text-red-300">
+                                      已吊销
+                                    </span>
+                                  )}
+                                  {!node.revokedReason && node.issuerVerified && (
+                                    <span className="rounded bg-stone-200/80 px-1 py-0.2 text-[9px] text-stone-600 dark:bg-stone-800 dark:text-stone-300">
+                                      已验签
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="text-[10px] text-stone-400">
+                                  {node.cert.publicKeyAlg} ·{" "}
+                                  {node.cert.notBefore.slice(0, 10)} ~{" "}
+                                  {node.cert.notAfter.slice(0, 10)}
+                                </div>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
                     {/* Warnings & uncovered files */}
                     {report.validityWarnings.length > 0 && (
                       <div className="mt-2 space-y-1 rounded bg-amber-50 p-2 text-[11px] text-amber-800 dark:bg-amber-950/40 dark:text-amber-300">

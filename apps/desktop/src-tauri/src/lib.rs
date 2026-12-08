@@ -456,6 +456,15 @@ struct SealMetadataDto {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+struct CertChainNodeDto {
+    cert: CertificateInfoDto,
+    is_trust_anchor: bool,
+    issuer_verified: bool,
+    revoked_reason: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct SignatureReportDto {
     id: String,
     signature_type: &'static str,
@@ -475,6 +484,7 @@ struct SignatureReportDto {
     validity_warnings: Vec<String>,
     uncovered_files: Vec<String>,
     signer_cert: Option<CertificateInfoDto>,
+    cert_chain: Vec<CertChainNodeDto>,
     seal_info: Option<SealMetadataDto>,
     references: Vec<ReferenceReportDto>,
 }
@@ -2113,20 +2123,17 @@ fn signature_report_to_dto(report: ofdmanager_core::sign::SignatureReport) -> Si
         seal_cert_authorized: report.seal_cert_authorized,
         validity_warnings: report.validity_warnings,
         uncovered_files: report.uncovered_files,
-        signer_cert: report.signer_cert.map(|c| CertificateInfoDto {
-            subject_cn: c.subject_cn,
-            subject_org: c.subject_org,
-            subject_ou: c.subject_ou,
-            issuer_cn: c.issuer_cn,
-            issuer_org: c.issuer_org,
-            serial_hex: c.serial_hex,
-            not_before: c.not_before,
-            not_after: c.not_after,
-            public_key_alg: c.public_key_alg,
-            self_signed: c.self_signed,
-            sha256_fingerprint: c.sha256_fingerprint,
-            is_ca: c.is_ca,
-        }),
+        signer_cert: report.signer_cert.map(map_cert_info_dto),
+        cert_chain: report
+            .cert_chain
+            .into_iter()
+            .map(|node| CertChainNodeDto {
+                cert: map_cert_info_dto(node.cert),
+                is_trust_anchor: node.is_trust_anchor,
+                issuer_verified: node.issuer_verified,
+                revoked_reason: node.revoked_reason,
+            })
+            .collect(),
         seal_info: report.seal_info.map(|s| SealMetadataDto {
             version: s.version,
             vid: s.vid,
@@ -2144,6 +2151,23 @@ fn signature_report_to_dto(report: ofdmanager_core::sign::SignatureReport) -> Si
                 status: digest_status_name(reference.status),
             })
             .collect(),
+    }
+}
+
+fn map_cert_info_dto(c: ofdmanager_core::sign::CertificateInfo) -> CertificateInfoDto {
+    CertificateInfoDto {
+        subject_cn: c.subject_cn,
+        subject_org: c.subject_org,
+        subject_ou: c.subject_ou,
+        issuer_cn: c.issuer_cn,
+        issuer_org: c.issuer_org,
+        serial_hex: c.serial_hex,
+        not_before: c.not_before,
+        not_after: c.not_after,
+        public_key_alg: c.public_key_alg,
+        self_signed: c.self_signed,
+        sha256_fingerprint: c.sha256_fingerprint,
+        is_ca: c.is_ca,
     }
 }
 

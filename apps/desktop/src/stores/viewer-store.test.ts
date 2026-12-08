@@ -1,5 +1,12 @@
 import { beforeEach, describe, expect, it } from "vitest";
 
+import { useI18nStore } from "@/lib/i18n";
+import {
+  clearUnpinnedRecents,
+  removeRecentFile,
+  toggleRecentPin,
+  upsertRecentFile,
+} from "@/lib/recents";
 import { validatePageRangeInput } from "@/lib/utils";
 import {
   clampZoom,
@@ -137,5 +144,50 @@ describe("validatePageRangeInput", () => {
     expect(validatePageRangeInput("0", 5)).not.toBeNull();
     expect(validatePageRangeInput("4-2", 5)).not.toBeNull();
     expect(validatePageRangeInput("6", 5)).not.toBeNull();
+  });
+});
+
+describe("recent files & sandbox bookmarks", () => {
+  it("pins favorites to the top, preserves sandbox bookmarks, and clears only unpinned entries", () => {
+    let list = upsertRecentFile([], {
+      path: "/docs/invoice1.ofd",
+      fileName: "invoice1.ofd",
+      pageCount: 1,
+      bookmark: "b64-bookmark-1",
+    });
+    list = upsertRecentFile(list, {
+      path: "/docs/invoice2.ofd",
+      fileName: "invoice2.ofd",
+      pageCount: 3,
+    });
+    list = toggleRecentPin(list, "/docs/invoice1.ofd");
+    expect(list[0].path).toBe("/docs/invoice1.ofd");
+    expect(list[0].pinned).toBe(true);
+    expect(list[0].bookmark).toBe("b64-bookmark-1");
+
+    // Re-opening preserves pinned flag and bookmark.
+    list = upsertRecentFile(list, {
+      path: "/docs/invoice1.ofd",
+      fileName: "invoice1.ofd",
+      pageCount: 2,
+    });
+    expect(list[0].pinned).toBe(true);
+    expect(list[0].bookmark).toBe("b64-bookmark-1");
+    expect(list[0].pageCount).toBe(2);
+
+    const afterClear = clearUnpinnedRecents(list);
+    expect(afterClear.map((x) => x.path)).toEqual(["/docs/invoice1.ofd"]);
+    expect(removeRecentFile(afterClear, "/docs/invoice1.ofd")).toEqual([]);
+  });
+});
+
+describe("i18n locale switching", () => {
+  it("toggles cleanly between zh-CN and en-US", () => {
+    useI18nStore.getState().setLocale("zh-CN");
+    expect(useI18nStore.getState().locale).toBe("zh-CN");
+    useI18nStore.getState().toggleLocale();
+    expect(useI18nStore.getState().locale).toBe("en-US");
+    useI18nStore.getState().toggleLocale();
+    expect(useI18nStore.getState().locale).toBe("zh-CN");
   });
 });

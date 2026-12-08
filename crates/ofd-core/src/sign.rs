@@ -156,6 +156,19 @@ pub struct CertificateInfo {
     pub is_ca: bool,
 }
 
+/// One hop in the resolved X.509 certificate chain (leaf → intermediate CA(s) → root CA).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CertChainNode {
+    pub cert: CertificateInfo,
+    /// True if this certificate matched a caller-supplied trust anchor.
+    pub is_trust_anchor: bool,
+    /// True if this certificate's signature was cryptographically verified by
+    /// its issuer in the chain (or self-verified for a trusted self-signed root).
+    pub issuer_verified: bool,
+    /// Revocation detail when this certificate appeared on a verified CRL.
+    pub revoked_reason: Option<String>,
+}
+
 /// Metadata extracted from an embedded GB/T 38540 / GM/T 0031 `SESeal`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SealMetadata {
@@ -201,6 +214,8 @@ pub struct SignatureReport {
     pub seal_info: Option<SealMetadata>,
     /// Parsed signer X.509 certificate metadata.
     pub signer_cert: Option<CertificateInfo>,
+    /// Resolved certificate chain from signer leaf up to the issuing/root CA(s).
+    pub cert_chain: Vec<CertChainNode>,
     /// Honest CA trust-chain status (supports multi-level intermediate chains).
     pub trust_status: TrustStatus,
     /// Whether the signer certificate is authorized by `SESeal.certList`
@@ -359,7 +374,7 @@ pub fn parse_trust_anchors_pem_or_der(bytes: &[u8]) -> Vec<Vec<u8>> {
 /// Inspect a DER-encoded X.509 certificate and return its metadata (subject,
 /// issuer, validity, algorithm, CA flag, and SHA-256 fingerprint).
 pub fn inspect_certificate_der(der: &[u8]) -> Option<CertificateInfo> {
-    let (info, _, _) = parse_and_check_cert(der, &[], &[], &[]);
+    let (info, _, _, _) = parse_and_check_cert(der, &[], &[], &[]);
     info
 }
 
@@ -753,6 +768,7 @@ fn verify_one(
         seal_crypto_status: crypto_layer.seal_crypto_status,
         seal_info: crypto_layer.seal_info,
         signer_cert: crypto_layer.signer_cert,
+        cert_chain: crypto_layer.cert_chain,
         trust_status: crypto_layer.trust_status,
         seal_cert_authorized: crypto_layer.seal_cert_authorized,
         validity_warnings: crypto_layer.validity_warnings,
@@ -771,6 +787,7 @@ struct CryptoLayerOutcome {
     seal_crypto_status: Option<CryptoStatus>,
     seal_info: Option<SealMetadata>,
     signer_cert: Option<CertificateInfo>,
+    cert_chain: Vec<CertChainNode>,
     trust_status: TrustStatus,
     seal_cert_authorized: Option<bool>,
     validity_warnings: Vec<String>,
@@ -785,6 +802,7 @@ impl CryptoLayerOutcome {
             seal_crypto_status: None,
             seal_info: None,
             signer_cert: None,
+            cert_chain: Vec::new(),
             trust_status: TrustStatus::NoCertificate,
             seal_cert_authorized: None,
             validity_warnings: Vec::new(),
@@ -829,7 +847,7 @@ fn verify_crypto_layer(
             matches_signature_xml_hash(expected, &ses.sign_alg_oid, xml)
         });
 
-        let (signer_cert, trust_status, cert_parsed) =
+        let (signer_cert, trust_status, cert_parsed, cert_chain) =
             parse_and_check_cert(&ses.signer_cert_der, &[], trust_anchors, crls);
 
         let crypto_status = if data_hash_ok != Some(true) {
@@ -842,10 +860,11 @@ fn verify_crypto_layer(
 
         let (seal_info, seal_crypto_status, seal_cert_authorized) = match ses.eseal {
             Some(ref seal) => {
-                let (maker_cert_info, _, maker_cert_parsed) = match seal.maker_cert_der.as_deref() {
-                    Some(der) => parse_and_check_cert(der, &[], trust_anchors, crls),
-                    None => (None, TrustStatus::NoCertificate, None),
-                };
+                let (maker_cert_info, _, maker_cert_parsed, _) =
+                    match seal.maker_cert_der.as_deref() {
+                        Some(der) => parse_and_check_cert(der, &[], trust_anchors, crls),
+                        None => (None, TrustStatus::NoCertificate, None, Vec::new()),
+                    };
                 let mut seal_status =
                     match (
                         maker_cert_parsed.as_ref(),
@@ -907,6 +926,7 @@ fn verify_crypto_layer(
             seal_crypto_status,
             seal_info,
             signer_cert,
+            cert_chain,
             trust_status,
             seal_cert_authorized,
             validity_warnings,
@@ -928,9 +948,9 @@ fn verify_crypto_layer(
             .filter_map(|der| Certificate::from_der(der).ok())
             .collect();
         let cert_der = select_cms_signer_cert(&cms.certificates, cms.signer_id.as_ref());
-        let (signer_cert, trust_status, cert_parsed) = match cert_der {
+        let (signer_cert, trust_status, cert_parsed, cert_chain) = match cert_der {
             Some(der) => parse_and_check_cert(der, &bundle_certs, trust_anchors, crls),
-            None => (None, TrustStatus::NoCertificate, None),
+            None => (None, TrustStatus::NoCertificate, None, Vec::new()),
         };
 
         // When signedAttrs is present, RFC 5652 §5.3 requires messageDigest to bind
@@ -998,6 +1018,7 @@ fn verify_crypto_layer(
             seal_crypto_status: None,
             seal_info: None,
             signer_cert,
+            cert_chain,
             trust_status,
             seal_cert_authorized: None,
             validity_warnings,
@@ -1013,6 +1034,7 @@ fn verify_crypto_layer(
         seal_crypto_status: None,
         seal_info: None,
         signer_cert: None,
+        cert_chain: Vec::new(),
         trust_status: TrustStatus::NoCertificate,
         seal_cert_authorized: None,
         validity_warnings: Vec::new(),
@@ -1665,92 +1687,89 @@ fn find_revocation_in_crls(
 
 /// Walk up to 8 levels of X.509 issuer certificates (from CMS intermediates
 /// and caller-supplied trust anchors) to verify whether `leaf` chains to any
-/// caller-supplied trust anchor and is not revoked by any verified CRL.
+/// caller-supplied trust anchor and is not revoked by any verified CRL, returning
+/// both the overall `TrustStatus` and the ordered chain nodes (leaf → root).
+fn check_trust_chain_with_nodes(
+    leaf: &Certificate,
+    intermediates: &[Certificate],
+    trust_anchors: &[Certificate],
+    crls: &[CertificateList],
+) -> (TrustStatus, Vec<CertChainNode>) {
+    const MAX_CHAIN_DEPTH: usize = 8;
+    let mut nodes: Vec<CertChainNode> = Vec::with_capacity(4);
+    let mut visited: Vec<&Certificate> = Vec::with_capacity(MAX_CHAIN_DEPTH + 1);
+    let mut current = leaf;
+    let mut reached_anchor = false;
+    let mut revoked_hit: Option<String> = None;
+
+    for _ in 0..MAX_CHAIN_DEPTH {
+        let is_anchor = trust_anchors.iter().any(|anchor| anchor == current);
+        if is_anchor {
+            reached_anchor = true;
+        }
+        let self_signed = current.tbs_certificate.subject == current.tbs_certificate.issuer;
+        visited.push(current);
+
+        // Find issuing parent (preferring trust_anchors if multiple candidates match).
+        let parent = if self_signed {
+            None
+        } else {
+            trust_anchors
+                .iter()
+                .chain(intermediates.iter())
+                .find(|cand| !visited.contains(cand) && verify_cert_issued_by(current, cand))
+        };
+
+        let revoked_reason = if let Some(p) = parent {
+            find_revocation_in_crls(current, p, crls)
+        } else {
+            None
+        };
+        if revoked_hit.is_none() {
+            if let Some(ref reason) = revoked_reason {
+                revoked_hit = Some(reason.clone());
+            }
+        }
+
+        let issuer_verified = parent.is_some()
+            || (is_anchor && self_signed && verify_cert_issued_by(current, current));
+        let info = certificate_to_info(current, None);
+        nodes.push(CertChainNode {
+            cert: info,
+            is_trust_anchor: is_anchor,
+            issuer_verified,
+            revoked_reason,
+        });
+
+        match parent {
+            Some(issuer) => {
+                current = issuer;
+            }
+            None => break,
+        }
+    }
+
+    let status = if let Some(reason) = revoked_hit {
+        TrustStatus::CertRevoked(reason)
+    } else if reached_anchor {
+        TrustStatus::TrustedByAnchor
+    } else {
+        TrustStatus::UntrustedNoAnchor
+    };
+
+    (status, nodes)
+}
+
 fn check_trust_chain(
     leaf: &Certificate,
     intermediates: &[Certificate],
     trust_anchors: &[Certificate],
     crls: &[CertificateList],
 ) -> TrustStatus {
-    const MAX_CHAIN_DEPTH: usize = 8;
-    if trust_anchors.is_empty() {
-        return TrustStatus::UntrustedNoAnchor;
-    }
-    let mut visited: Vec<&Certificate> = Vec::with_capacity(MAX_CHAIN_DEPTH + 1);
-    let mut current = leaf;
-    for _ in 0..MAX_CHAIN_DEPTH {
-        // Even if `current` itself is pinned directly in `trust_anchors` (e.g. an
-        // operating CA cert), check whether a parent CA in our pool issued & revoked it.
-        if trust_anchors.iter().any(|anchor| anchor == current) {
-            if !crls.is_empty() {
-                for parent in intermediates.iter().chain(trust_anchors.iter()) {
-                    if parent != current && verify_cert_issued_by(current, parent) {
-                        if let Some(reason) = find_revocation_in_crls(current, parent, crls) {
-                            return TrustStatus::CertRevoked(reason);
-                        }
-                    }
-                }
-            }
-            return TrustStatus::TrustedByAnchor;
-        }
-        if let Some(anchor) = trust_anchors
-            .iter()
-            .find(|anchor| verify_cert_issued_by(current, anchor))
-        {
-            if let Some(reason) = find_revocation_in_crls(current, anchor, crls) {
-                return TrustStatus::CertRevoked(reason);
-            }
-            // Also check if this issuing anchor itself was revoked by a higher root CA.
-            if !crls.is_empty() {
-                for parent in intermediates.iter().chain(trust_anchors.iter()) {
-                    if parent != anchor && verify_cert_issued_by(anchor, parent) {
-                        if let Some(reason) = find_revocation_in_crls(anchor, parent, crls) {
-                            return TrustStatus::CertRevoked(reason);
-                        }
-                    }
-                }
-            }
-            return TrustStatus::TrustedByAnchor;
-        }
-        if current.tbs_certificate.subject == current.tbs_certificate.issuer {
-            // Self-signed certificate not in trust_anchors.
-            return TrustStatus::UntrustedNoAnchor;
-        }
-        visited.push(current);
-        let next = intermediates
-            .iter()
-            .chain(trust_anchors.iter())
-            .find(|cand| !visited.contains(cand) && verify_cert_issued_by(current, cand));
-        match next {
-            Some(issuer) => {
-                if let Some(reason) = find_revocation_in_crls(current, issuer, crls) {
-                    return TrustStatus::CertRevoked(reason);
-                }
-                current = issuer;
-            }
-            None => return TrustStatus::UntrustedNoAnchor,
-        }
-    }
-    TrustStatus::UntrustedNoAnchor
+    check_trust_chain_with_nodes(leaf, intermediates, trust_anchors, crls).0
 }
 
-fn parse_and_check_cert(
-    der: &[u8],
-    intermediates: &[Certificate],
-    trust_anchors: &[Certificate],
-    crls: &[CertificateList],
-) -> (Option<CertificateInfo>, TrustStatus, Option<Certificate>) {
-    let cert = match Certificate::from_der(der) {
-        Ok(c) => c,
-        Err(e) => {
-            return (
-                None,
-                TrustStatus::CertInvalid(format!("X.509 decode failed: {e}")),
-                None,
-            )
-        }
-    };
-
+fn certificate_to_info(cert: &Certificate, raw_der: Option<&[u8]>) -> CertificateInfo {
     let subject_cn = find_rdn_attr(&cert.tbs_certificate.subject, OID_CN);
     let subject_org = find_rdn_attr(&cert.tbs_certificate.subject, OID_O);
     let subject_ou = find_rdn_attr(&cert.tbs_certificate.subject, OID_OU);
@@ -1790,14 +1809,22 @@ fn parse_and_check_cert(
         pk_oid
     };
     let self_signed = cert.tbs_certificate.subject == cert.tbs_certificate.issuer;
-    let sha256_fingerprint = sha2::Sha256::digest(der)
+    let encoded_der;
+    let der_bytes = match raw_der {
+        Some(b) => b,
+        None => {
+            encoded_der = cert.to_der().unwrap_or_default();
+            &encoded_der
+        }
+    };
+    let sha256_fingerprint = sha2::Sha256::digest(der_bytes)
         .iter()
         .map(|b| format!("{b:02X}"))
         .collect::<Vec<_>>()
         .join(":");
-    let is_ca = cert_is_ca(&cert);
+    let is_ca = cert_is_ca(cert);
 
-    let info = CertificateInfo {
+    CertificateInfo {
         subject_cn,
         subject_org,
         subject_ou,
@@ -1810,13 +1837,40 @@ fn parse_and_check_cert(
         self_signed,
         sha256_fingerprint,
         is_ca,
+    }
+}
+
+fn parse_and_check_cert(
+    der: &[u8],
+    intermediates: &[Certificate],
+    trust_anchors: &[Certificate],
+    crls: &[CertificateList],
+) -> (
+    Option<CertificateInfo>,
+    TrustStatus,
+    Option<Certificate>,
+    Vec<CertChainNode>,
+) {
+    let cert = match Certificate::from_der(der) {
+        Ok(c) => c,
+        Err(e) => {
+            return (
+                None,
+                TrustStatus::CertInvalid(format!("X.509 decode failed: {e}")),
+                None,
+                Vec::new(),
+            )
+        }
     };
+
+    let info = certificate_to_info(&cert, Some(der));
 
     // Check against caller-supplied trust anchors and CRLs, walking any intermediate
     // CAs bundled in the signature or supplied in `trust_anchors` (pure Rust, no OS I/O).
-    let trust_status = check_trust_chain(&cert, intermediates, trust_anchors, crls);
+    let (trust_status, cert_chain) =
+        check_trust_chain_with_nodes(&cert, intermediates, trust_anchors, crls);
 
-    (Some(info), trust_status, Some(cert))
+    (Some(info), trust_status, Some(cert), cert_chain)
 }
 
 fn cert_is_ca(cert: &Certificate) -> bool {
@@ -2103,6 +2157,7 @@ mod tests {
             seal_crypto_status: Some(CryptoStatus::SignatureInvalid),
             seal_info: None,
             signer_cert: None,
+            cert_chain: Vec::new(),
             trust_status: TrustStatus::UntrustedNoAnchor,
             seal_cert_authorized: None,
             validity_warnings: Vec::new(),
@@ -2301,8 +2356,12 @@ o7fMYdHTgtH3CHTMF7YXAUzp4eqFAST/htKcMeUXNQdk8zHAAaS08EdzRVVUO3bV\
         assert!(!verify_cert_issued_by(&root_cert, &sub_cert));
 
         // Verify trust chain resolution via parse_and_check_cert:
-        let (_, status, _) = parse_and_check_cert(&ders[0], &[], &[root_cert], &[]);
+        let (_, status, _, chain) = parse_and_check_cert(&ders[0], &[], &[root_cert], &[]);
         assert_eq!(status, TrustStatus::TrustedByAnchor);
+        assert_eq!(chain.len(), 2);
+        assert!(chain[0].issuer_verified);
+        assert!(chain[1].is_trust_anchor);
+        assert!(chain[1].issuer_verified);
     }
 
     #[test]
@@ -2382,13 +2441,16 @@ yA==";
         let crl = CertificateList::from_der(&crl_der).unwrap();
 
         // Without CRL -> leaf chains to root and is trusted.
-        let (_, status_no_crl, _) =
+        let (_, status_no_crl, _, chain_ok) =
             parse_and_check_cert(&leaf_der, &[], std::slice::from_ref(&root_cert), &[]);
         assert_eq!(status_no_crl, TrustStatus::TrustedByAnchor);
+        assert_eq!(chain_ok.len(), 2);
+        assert!(chain_ok[0].revoked_reason.is_none());
 
         // With valid CRL signed by root -> leaf serial 10:01 is flagged revoked!
-        let (_, status_with_crl, _) =
+        let (_, status_with_crl, _, chain_revoked) =
             parse_and_check_cert(&leaf_der, &[], std::slice::from_ref(&root_cert), &[crl]);
+        assert!(chain_revoked[0].revoked_reason.is_some());
         match status_with_crl {
             TrustStatus::CertRevoked(reason) => {
                 assert!(reason.contains("OFD Revoked Leaf"), "got: {reason}");
@@ -2401,7 +2463,7 @@ yA==";
         let mut forged_der = crl_der.clone();
         *forged_der.last_mut().unwrap() ^= 0x01;
         let forged_crl = CertificateList::from_der(&forged_der).unwrap();
-        let (_, status_forged, _) =
+        let (_, status_forged, _, _) =
             parse_and_check_cert(&leaf_der, &[], &[root_cert], &[forged_crl]);
         assert_eq!(status_forged, TrustStatus::TrustedByAnchor);
     }

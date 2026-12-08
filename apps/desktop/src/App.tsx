@@ -16,6 +16,7 @@ import { BatchQueueModal } from "@/components/viewer/batch-queue-modal";
 import { DocumentHeader } from "@/components/viewer/document-header";
 import { DocumentInspector } from "@/components/viewer/document-inspector";
 import { DocumentSidebar } from "@/components/viewer/document-sidebar";
+import { DocumentTabs } from "@/components/viewer/document-tabs";
 import { DocumentViewport } from "@/components/viewer/document-viewport";
 import { EmptyState } from "@/components/viewer/empty-state";
 import { ExportDialog } from "@/components/viewer/export-dialog";
@@ -245,6 +246,7 @@ export default function App() {
   return (
     <div className="flex h-dvh min-h-[540px] w-full min-w-[760px] flex-col overflow-hidden bg-background text-foreground">
       <DocumentHeader />
+      <DocumentTabs />
 
       <div className="relative flex min-h-0 flex-1">
         {document && sidebarOpen && <DocumentSidebar />}
