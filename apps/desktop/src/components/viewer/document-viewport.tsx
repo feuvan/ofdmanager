@@ -2,7 +2,13 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { LoaderCircle, TriangleAlert } from "lucide-react";
 
 import { TextLayer } from "@/components/viewer/text-layer";
-import { renderPage } from "@/lib/tauri";
+import {
+  chooseAttachmentSaveDestination,
+  openExternalUrl,
+  renderPage,
+  saveAttachment,
+  type PageLinkDto,
+} from "@/lib/tauri";
 import { useViewerStore } from "@/stores/viewer-store";
 
 const CSS_DPI = 96;
@@ -57,6 +63,7 @@ function getScale(
 export function DocumentViewport() {
   const document = useViewerStore((state) => state.document);
   const pageIndex = useViewerStore((state) => state.pageIndex);
+  const goToPage = useViewerStore((state) => state.goToPage);
   const zoom = useViewerStore((state) => state.zoom);
   const fitMode = useViewerStore((state) => state.fitMode);
   const setFitScale = useViewerStore((state) => state.setFitScale);
@@ -147,6 +154,44 @@ export function DocumentViewport() {
     [],
   );
 
+  const currentLinks = useMemo(
+    () =>
+      (document?.pageLinks ?? []).filter(
+        (link) => link.pageIndex === pageIndex,
+      ),
+    [document?.pageLinks, pageIndex],
+  );
+
+  const handleLinkClick = async (link: PageLinkDto) => {
+    if (link.kind === "goto" && link.targetPageIndex !== null) {
+      goToPage(link.targetPageIndex);
+      return;
+    }
+    if (link.kind === "uri" && link.uri) {
+      try {
+        await openExternalUrl(link.uri);
+      } catch {
+        // Ignore disallowed schemes or OS opener failure gracefully.
+      }
+      return;
+    }
+    if (link.kind === "gotoA" && link.attachId && document) {
+      const att = document.attachments.find(
+        (item) => item.id === link.attachId || item.name === link.attachId,
+      );
+      if (!att) {
+        return;
+      }
+      const dest = await chooseAttachmentSaveDestination(
+        att.name || att.id,
+        att.format,
+      );
+      if (dest) {
+        await saveAttachment(att.id, dest);
+      }
+    }
+  };
+
   if (!document || !page) {
     return null;
   }
@@ -184,6 +229,40 @@ export function DocumentViewport() {
             heightMm={page.heightMm}
             scale={scale}
           />
+
+          {/* Interactive CLICK link actions (Goto / URI / GotoA) */}
+          {currentLinks.length > 0 && (
+            <div className="pointer-events-none absolute inset-0">
+              {currentLinks.flatMap((link, linkIdx) =>
+                link.rects.map((rect, rectIdx) => {
+                  const title =
+                    link.kind === "goto" && link.targetPageIndex !== null
+                      ? `跳转到第 ${link.targetPageIndex + 1} 页`
+                      : link.kind === "uri" && link.uri
+                        ? `打开链接：${link.uri}`
+                        : link.attachId
+                          ? `保存附件：${link.attachId}`
+                          : "交互链接";
+                  return (
+                    <button
+                      key={`${linkIdx}-${rectIdx}`}
+                      type="button"
+                      title={title}
+                      aria-label={title}
+                      onClick={() => void handleLinkClick(link)}
+                      className="pointer-events-auto absolute cursor-pointer rounded-[2px] border border-transparent transition-colors hover:border-primary/50 hover:bg-primary/10 focus-visible:outline-2 focus-visible:outline-primary"
+                      style={{
+                        left: `${(rect.x / page.widthMm) * 100}%`,
+                        top: `${(rect.y / page.heightMm) * 100}%`,
+                        width: `${(rect.w / page.widthMm) * 100}%`,
+                        height: `${(rect.h / page.heightMm) * 100}%`,
+                      }}
+                    />
+                  );
+                }),
+              )}
+            </div>
+          )}
 
           {rendering && (
             <div className="pointer-events-none absolute right-3 bottom-3 flex items-center gap-2 rounded-lg border border-border/70 bg-background/90 px-2.5 py-1.5 text-[11px] text-muted-foreground shadow-sm backdrop-blur">

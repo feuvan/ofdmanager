@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
 use ofd_core::fonts::FontResolutionKind;
-use ofd_core::sign::{CryptoStatus, SignatureFormat, TrustStatus};
+use ofd_core::sign::{SignatureFormat, TrustStatus};
 use ofd_pdf::{
     export_pdf, export_verification_report_json, export_verification_report_pdf, parse_page_range,
     PdfExportOptions, VerificationReportMeta,
@@ -152,13 +152,72 @@ struct InfoJson {
     page_count: usize,
     title: Option<String>,
     author: Option<String>,
+    subject: Option<String>,
+    abstract_text: Option<String>,
     creator: Option<String>,
     creation_date: Option<String>,
+    mod_date: Option<String>,
+    keywords: Vec<String>,
+    custom_datas: Vec<(String, String)>,
     signature_count: usize,
     seal_count: usize,
     annotation_count: usize,
+    attachment_count: usize,
+    custom_tag_count: usize,
+    attachments: Vec<AttachmentInfoJson>,
+    custom_tags: Vec<CustomTagInfoJson>,
+    permissions: Option<PermissionsInfoJson>,
+    v_preferences: Option<VPreferencesInfoJson>,
     warnings: Vec<String>,
     fonts: Vec<FontInfoJson>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AttachmentInfoJson {
+    id: String,
+    name: String,
+    format: Option<String>,
+    size_bytes: usize,
+    visible: bool,
+    usage: String,
+    file_loc: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CustomTagInfoJson {
+    namespace: String,
+    schema_loc: Option<String>,
+    file_loc: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PermissionsInfoJson {
+    edit: bool,
+    annot: bool,
+    export: bool,
+    signature: bool,
+    watermark: bool,
+    print_screen: bool,
+    printable: bool,
+    print_copies: i32,
+    valid_start: Option<String>,
+    valid_end: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct VPreferencesInfoJson {
+    page_mode: Option<String>,
+    page_layout: Option<String>,
+    tab_display: Option<String>,
+    hide_toolbar: bool,
+    hide_menubar: bool,
+    hide_window_ui: bool,
+    zoom_mode: Option<String>,
+    zoom: Option<f32>,
 }
 
 #[derive(Serialize)]
@@ -204,11 +263,62 @@ fn cmd_info(input: &Path, json: bool) -> Result<ExitCode, Box<dyn std::error::Er
             page_count: doc.pages.len(),
             title: doc.metadata.title.clone(),
             author: doc.metadata.author.clone(),
+            subject: doc.metadata.subject.clone(),
+            abstract_text: doc.metadata.abstract_text.clone(),
             creator: doc.metadata.creator.clone(),
             creation_date: doc.metadata.creation_date.clone(),
+            mod_date: doc.metadata.mod_date.clone(),
+            keywords: doc.metadata.keywords.clone(),
+            custom_datas: doc.metadata.custom_datas.clone(),
             signature_count: doc.signatures.len(),
             seal_count: doc.seals.len(),
             annotation_count: doc.annotations.len(),
+            attachment_count: doc.attachments.len(),
+            custom_tag_count: doc.custom_tags.len(),
+            attachments: doc
+                .attachments
+                .iter()
+                .map(|a| AttachmentInfoJson {
+                    id: a.id.clone(),
+                    name: a.name.clone(),
+                    format: a.format.clone(),
+                    size_bytes: a.data.len(),
+                    visible: a.visible,
+                    usage: a.usage.clone(),
+                    file_loc: a.file_loc.clone(),
+                })
+                .collect(),
+            custom_tags: doc
+                .custom_tags
+                .iter()
+                .map(|t| CustomTagInfoJson {
+                    namespace: t.namespace.clone(),
+                    schema_loc: t.schema_loc.clone(),
+                    file_loc: t.file_loc.clone(),
+                })
+                .collect(),
+            permissions: doc.permissions.as_ref().map(|p| PermissionsInfoJson {
+                edit: p.edit,
+                annot: p.annot,
+                export: p.export,
+                signature: p.signature,
+                watermark: p.watermark,
+                print_screen: p.print_screen,
+                printable: p.printable,
+                print_copies: p.print_copies,
+                valid_start: p.valid_start.clone(),
+                valid_end: p.valid_end.clone(),
+            }),
+            v_preferences: doc.v_preferences.as_ref().map(|v| VPreferencesInfoJson {
+                page_mode: v.page_mode.clone(),
+                page_layout: v.page_layout.clone(),
+                tab_display: v.tab_display.clone(),
+                hide_toolbar: v.hide_toolbar,
+                hide_menubar: v.hide_menubar,
+                hide_window_ui: v.hide_window_ui,
+                zoom_mode: v.zoom_mode.clone(),
+                zoom: v.zoom,
+            }),
             warnings: doc.warnings.clone(),
             fonts: font_infos,
         };
@@ -230,12 +340,56 @@ fn cmd_info(input: &Path, json: bool) -> Result<ExitCode, Box<dyn std::error::Er
         if let Some(c) = &doc.metadata.creator {
             println!("Creator:     {c}");
         }
+        if !doc.metadata.keywords.is_empty() {
+            println!("Keywords:    {}", doc.metadata.keywords.join(", "));
+        }
+        if !doc.metadata.custom_datas.is_empty() {
+            println!("CustomDatas ({}):", doc.metadata.custom_datas.len());
+            for (k, v) in &doc.metadata.custom_datas {
+                println!("  {k} = {v}");
+            }
+        }
+        if let Some(p) = &doc.permissions {
+            println!(
+                "Permissions: edit={} annot={} export={} print={} (copies={}) screenshot={}",
+                p.edit, p.annot, p.export, p.printable, p.print_copies, p.print_screen
+            );
+        }
+        if let Some(vp) = &doc.v_preferences {
+            println!(
+                "Preferences: mode={} layout={} zoom_mode={}",
+                vp.page_mode.as_deref().unwrap_or("None"),
+                vp.page_layout.as_deref().unwrap_or("OneColumn"),
+                vp.zoom_mode.as_deref().unwrap_or("Default")
+            );
+        }
         println!(
-            "Signatures:  {} (Seals: {}, Annotations: {})",
+            "Signatures:  {} (Seals: {}, Annotations: {}, Attachments: {}, CustomTags: {})",
             doc.signatures.len(),
             doc.seals.len(),
-            doc.annotations.len()
+            doc.annotations.len(),
+            doc.attachments.len(),
+            doc.custom_tags.len()
         );
+        if !doc.attachments.is_empty() {
+            println!("Attachments ({}):", doc.attachments.len());
+            for a in &doc.attachments {
+                println!(
+                    "  [{}] {} ({} bytes, visible={}, loc={})",
+                    a.id,
+                    a.name,
+                    a.data.len(),
+                    a.visible,
+                    a.file_loc
+                );
+            }
+        }
+        if !doc.custom_tags.is_empty() {
+            println!("CustomTags ({}):", doc.custom_tags.len());
+            for t in &doc.custom_tags {
+                println!("  ns={:?} loc={}", t.namespace, t.file_loc);
+            }
+        }
         println!("Fonts ({}):", font_infos.len());
         for f in &font_infos {
             println!("  [{}] {} -> {}", f.id, f.declared_family, f.resolution);
@@ -565,9 +719,7 @@ fn cmd_verify(
         );
     }
 
-    let all_ok = reports
-        .iter()
-        .all(|r| r.integrity_ok() && matches!(r.crypto_status, CryptoStatus::Verified));
+    let all_ok = reports.iter().all(|r| r.crypto_ok());
     Ok(if all_ok && !verification_incomplete {
         ExitCode::SUCCESS
     } else {

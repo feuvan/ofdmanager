@@ -146,3 +146,50 @@ fn tampering_signature_xml_is_detected_by_data_hash_check() {
     assert_eq!(reports[0].crypto_status, CryptoStatus::DataHashMismatch);
     assert!(!reports[0].crypto_ok());
 }
+
+#[test]
+fn spoofing_seal_esl_without_touching_signed_value_is_detected() {
+    // Pick a signed fixture that ships a separate Seal.esl referenced by Seal/BaseLoc.
+    let orig = fixture_bytes("v4-ride-right.ofd");
+    let orig_pkg = ofd_core::open(orig.clone()).unwrap();
+    let has_separate_esl = orig_pkg.documents[0].signatures.iter().any(|s| {
+        s.seal_loc
+            .as_deref()
+            .is_some_and(|sl| !sl.is_empty() && Some(sl) != s.signed_value_loc.as_deref())
+    });
+    assert!(
+        has_separate_esl,
+        "v4-ride-right.ofd should have a separate Seal.esl"
+    );
+
+    // Flip 1 byte in Seal.esl while leaving SignedValue.dat and Signature.xml intact.
+    let mut reader = zip::ZipArchive::new(Cursor::new(&orig)).unwrap();
+    let mut out = Cursor::new(Vec::new());
+    {
+        let mut writer = zip::ZipWriter::new(&mut out);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for i in 0..reader.len() {
+            let mut f = reader.by_index(i).unwrap();
+            let name = f.name().unwrap().into_owned();
+            let mut data = Vec::new();
+            f.read_to_end(&mut data).unwrap();
+            if name.to_ascii_lowercase().ends_with(".esl") {
+                data.clear();
+                data.extend_from_slice(b"spoofed-seal-bytes");
+            }
+            writer.start_file(&name, opts).unwrap();
+            writer.write_all(&data).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+    let spoofed = out.into_inner();
+    let pkg = ofd_core::open(spoofed.clone()).unwrap();
+    let reports = ofd_core::sign::verify(spoofed, &pkg.documents[0].signatures).unwrap();
+    assert!(!reports.is_empty());
+    assert_eq!(
+        reports[0].seal_crypto_status,
+        Some(CryptoStatus::SignatureInvalid)
+    );
+    assert!(!reports[0].crypto_ok());
+}

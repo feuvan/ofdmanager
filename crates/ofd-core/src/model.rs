@@ -41,6 +41,14 @@ pub struct Document {
     pub bookmarks: Vec<Bookmark>,
     /// `Document/Actions` — document-level actions, event type `DO` (§14.1).
     pub actions: Vec<Action>,
+    /// `Document/Permissions` — document-level usage/print/export permissions (§7.5 Table 8).
+    pub permissions: Option<Permissions>,
+    /// `Document/VPreferences` — viewer presentation preferences (§7.5 Table 9).
+    pub v_preferences: Option<VPreferences>,
+    /// `Document/Attachments` — embedded attachments (Ch 20, `Attachments.xml`).
+    pub attachments: Vec<Attachment>,
+    /// `Document/CustomTags` — structured semantic tags (Ch 16, `CustomTags.xml`).
+    pub custom_tags: Vec<CustomTag>,
     pub metadata: Metadata,
     /// Electronic seal stamps (GB/T 38540), rendered as appearance only.
     pub seals: Vec<Seal>,
@@ -186,16 +194,110 @@ pub enum SealAppearance {
     Ofd(Vec<u8>),
 }
 
-/// Document metadata drawn from `DocInfo` / `CustomDatas`.
+/// Document metadata drawn from `DocInfo` / `CustomDatas` (§7.4 Table 4).
 #[derive(Debug, Default, Clone)]
 pub struct Metadata {
     pub title: Option<String>,
     pub author: Option<String>,
     pub subject: Option<String>,
+    pub abstract_text: Option<String>,
     pub creator: Option<String>,
     pub creator_version: Option<String>,
     pub creation_date: Option<String>,
+    pub mod_date: Option<String>,
     pub doc_id: Option<String>,
+    pub doc_usage: Option<String>,
+    pub cover: Option<String>,
+    pub keywords: Vec<String>,
+    pub custom_datas: Vec<(String, String)>,
+}
+
+/// Document-level permissions (`CT_Permission`, §7.5 Table 8).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Permissions {
+    pub edit: bool,
+    pub annot: bool,
+    pub export: bool,
+    pub signature: bool,
+    pub watermark: bool,
+    pub print_screen: bool,
+    /// `Print/@Printable` (defaults to `true` when `Print` is omitted).
+    pub printable: bool,
+    /// `Print/@Copies` (`-1` = unlimited, `0` = disallowed, `>0` = max copies).
+    pub print_copies: i32,
+    /// `ValidPeriod/@StartDate` (`xs:dateTime`).
+    pub valid_start: Option<String>,
+    /// `ValidPeriod/@EndDate` (`xs:dateTime`).
+    pub valid_end: Option<String>,
+}
+
+impl Default for Permissions {
+    fn default() -> Self {
+        Self {
+            edit: true,
+            annot: true,
+            export: true,
+            signature: true,
+            watermark: true,
+            print_screen: true,
+            printable: true,
+            print_copies: -1,
+            valid_start: None,
+            valid_end: None,
+        }
+    }
+}
+
+/// Viewer display preferences (`CT_VPreferences`, §7.5 Table 9).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct VPreferences {
+    /// `None`, `FullScreen`, `UseOutlines`, `UseThumbs`, `UseCustomTags`,
+    /// `UseLayers`, `UseAttatchs` / `UseAttachments`, `UseBookmarks`.
+    pub page_mode: Option<String>,
+    /// `OnePage`, `OneColumn`, `TwoPageL`, `TwoColumnL`, `TwoPageR`, `TwoColumnR`.
+    pub page_layout: Option<String>,
+    /// `DocTitle` or `FileName`.
+    pub tab_display: Option<String>,
+    pub hide_toolbar: bool,
+    pub hide_menubar: bool,
+    pub hide_window_ui: bool,
+    /// `Default`, `FitHeight`, `FitWidth`, `FitRect`.
+    pub zoom_mode: Option<String>,
+    /// Explicit zoom scale factor (`Zoom`, e.g. `1.0` = 100%).
+    pub zoom: Option<f32>,
+}
+
+/// An embedded file attachment (`CT_Attachment`, GB/T 33190 Ch 20).
+#[derive(Debug, Clone)]
+pub struct Attachment {
+    pub id: String,
+    pub name: String,
+    pub format: Option<String>,
+    pub creation_date: Option<String>,
+    pub mod_date: Option<String>,
+    /// Declared size in KB (`@Size`), if provided.
+    pub size_kb: Option<f64>,
+    /// `@Visible` (default `true`).
+    pub visible: bool,
+    /// `@Usage` (default `"none"`).
+    pub usage: String,
+    /// Normalized in-package path resolved from `<FileLoc>`.
+    pub file_loc: String,
+    /// Raw attachment payload bytes loaded from the ZIP container.
+    pub data: Vec<u8>,
+}
+
+/// A structured semantic tag entry (`CustomTags/CustomTag`, GB/T 33190 Ch 16).
+#[derive(Debug, Clone)]
+pub struct CustomTag {
+    /// `@NameSpace` (Appendix A.9 `CustomTags.xsd`) or legacy `@TypeID` (§16 Table 63).
+    pub namespace: String,
+    /// Optional resolved `<SchemaLoc>` path.
+    pub schema_loc: Option<String>,
+    /// Resolved `<FileLoc>` path.
+    pub file_loc: String,
+    /// Raw decoded XML content of `<FileLoc>`, if present and readable.
+    pub content: Option<String>,
 }
 
 /// A bookmark/outline entry (`CT_OutlineElem`) pointing at a page.
@@ -203,6 +305,10 @@ pub struct Metadata {
 pub struct OutlineItem {
     pub title: String,
     pub page_index: Option<usize>,
+    /// `OutlineElem/@Expanded` (default `true` per §7.8 Table 17 / `Document.xsd`).
+    pub expanded: bool,
+    /// `OutlineElem/@Count`, if declared.
+    pub count: Option<i32>,
     pub children: Vec<OutlineItem>,
     /// `OutlineElem/Actions` — actions run when this node is activated (§14).
     pub actions: Vec<Action>,

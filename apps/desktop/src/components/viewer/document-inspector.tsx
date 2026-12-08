@@ -5,14 +5,19 @@ import {
   ChevronRight,
   CircleAlert,
   Copy,
+  Download,
   FileDown,
   FileWarning,
   Fingerprint,
   Info,
   LoaderCircle,
+  Lock,
+  MessageSquare,
+  Paperclip,
   ShieldAlert,
   ShieldCheck,
   ShieldQuestion,
+  Tag,
   Type,
   UserRound,
 } from "lucide-react";
@@ -20,11 +25,15 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
-import type {
-  CryptoStatus,
-  DigestStatus,
-  SignatureReport,
-  TrustStatus,
+import {
+  chooseAttachmentSaveDestination,
+  saveAttachment,
+  type AttachmentDto,
+  type CryptoStatus,
+  type CustomTagDto,
+  type DigestStatus,
+  type SignatureReport,
+  type TrustStatus,
 } from "@/lib/tauri";
 import { formatFileSize, formatPageSize } from "@/lib/utils";
 import { useViewerStore } from "@/stores/viewer-store";
@@ -381,11 +390,47 @@ function VerificationSummary() {
   );
 }
 
+function CustomTagCard({ tag }: { tag: CustomTagDto }) {
+  const [expanded, setExpanded] = useState(false);
+
+  return (
+    <div className="rounded-lg border border-border/70 bg-muted/25 p-2.5 text-[11px]">
+      <div className="flex items-center justify-between gap-2">
+        <span className="truncate font-medium" title={tag.namespace || tag.fileLoc}>
+          {tag.namespace || "未命名标引"}
+        </span>
+        {tag.preview && (
+          <button
+            type="button"
+            onClick={() => setExpanded((v) => !v)}
+            className="shrink-0 text-[10px] font-medium text-primary hover:underline"
+          >
+            {expanded ? "收起 XML" : "查看 XML"}
+          </button>
+        )}
+      </div>
+      <p className="mt-0.5 truncate font-mono text-[10px] text-muted-foreground" title={tag.fileLoc}>
+        {tag.fileLoc}
+      </p>
+      {expanded && tag.preview && (
+        <pre className="mt-2 max-h-40 overflow-auto rounded bg-background/80 p-2 font-mono text-[10px] leading-4 whitespace-pre-wrap break-all text-foreground/85">
+          {tag.preview}
+        </pre>
+      )}
+    </div>
+  );
+}
+
 export function DocumentInspector() {
   const document = useViewerStore((state) => state.document);
   const pageIndex = useViewerStore((state) => state.pageIndex);
+  const goToPage = useViewerStore((state) => state.goToPage);
   const [showAllWarnings, setShowAllWarnings] = useState(false);
   const [copiedWarnings, setCopiedWarnings] = useState(false);
+  const [savingAttachmentId, setSavingAttachmentId] = useState<string | null>(
+    null,
+  );
+  const [attachmentNotice, setAttachmentNotice] = useState<string | null>(null);
 
   if (!document) {
     return null;
@@ -403,6 +448,28 @@ export function DocumentInspector() {
         setCopiedWarnings(true);
         window.setTimeout(() => setCopiedWarnings(false), 1800);
       });
+  };
+
+  const handleSaveAttachment = async (attachment: AttachmentDto) => {
+    try {
+      const dest = await chooseAttachmentSaveDestination(
+        attachment.name || attachment.id || "attachment",
+        attachment.format,
+      );
+      if (!dest) {
+        return;
+      }
+      setSavingAttachmentId(attachment.id);
+      setAttachmentNotice(null);
+      const written = await saveAttachment(attachment.id, dest);
+      setAttachmentNotice(`已保存 ${attachment.name} (${formatFileSize(written)})`);
+    } catch (error) {
+      setAttachmentNotice(
+        error instanceof Error ? error.message : String(error),
+      );
+    } finally {
+      setSavingAttachmentId(null);
+    }
   };
 
   return (
@@ -475,15 +542,221 @@ export function DocumentInspector() {
           <dl>
             <Property label="标题" value={document.title ?? "未命名"} />
             <Property label="作者" value={document.author ?? "未知"} />
+            {document.subject && (
+              <Property label="主题" value={document.subject} />
+            )}
+            {document.abstractText && (
+              <Property label="摘要" value={document.abstractText} />
+            )}
             <Property label="创建工具" value={document.creator ?? "未知"} />
             <Property label="创建日期" value={document.creationDate ?? "未知"} />
+            {document.modDate && (
+              <Property label="修改日期" value={document.modDate} />
+            )}
+            {document.docUsage && (
+              <Property label="文档分类" value={document.docUsage} />
+            )}
             <Property
               label="文档 ID"
               value={document.docId ?? "未提供"}
               mono
             />
+            {document.keywords.length > 0 && (
+              <Property
+                label="关键词"
+                value={document.keywords.join("、")}
+              />
+            )}
           </dl>
+          {document.customDatas.length > 0 && (
+            <div className="mt-2 border-t border-border/60 pt-2">
+              <p className="mb-1 text-[11px] font-medium text-muted-foreground">
+                自定义元数据
+              </p>
+              <dl>
+                {document.customDatas.map((item, idx) => (
+                  <Property
+                    key={`${idx}-${item.name}`}
+                    label={item.name}
+                    value={item.value || "-"}
+                  />
+                ))}
+              </dl>
+            </div>
+          )}
         </section>
+
+        {document.permissions && (
+          <>
+            <Separator />
+            <section className="p-4">
+              <div className="mb-2 flex items-center gap-2">
+                <Lock className="size-3.5 text-muted-foreground" />
+                <h3 className="text-[11px] font-semibold tracking-wide text-muted-foreground uppercase">
+                  文档权限
+                </h3>
+              </div>
+              <div className="flex flex-wrap gap-1.5 text-[11px]">
+                <Badge variant={document.permissions.printable ? "secondary" : "warning"}>
+                  {document.permissions.printable
+                    ? document.permissions.printCopies >= 0
+                      ? `允许打印 (${document.permissions.printCopies} 份)`
+                      : "允许打印"
+                    : "禁止打印"}
+                </Badge>
+                <Badge variant={document.permissions.export ? "secondary" : "warning"}>
+                  {document.permissions.export ? "允许导出" : "禁止导出"}
+                </Badge>
+                <Badge variant={document.permissions.edit ? "secondary" : "warning"}>
+                  {document.permissions.edit ? "允许编辑" : "只读"}
+                </Badge>
+                <Badge variant={document.permissions.annot ? "secondary" : "warning"}>
+                  {document.permissions.annot ? "允许批注" : "禁止批注"}
+                </Badge>
+                <Badge variant={document.permissions.printScreen ? "secondary" : "warning"}>
+                  {document.permissions.printScreen ? "允许截屏" : "禁止截屏"}
+                </Badge>
+              </div>
+              {(document.permissions.validStart || document.permissions.validEnd) && (
+                <p className="mt-2 text-[11px] text-muted-foreground">
+                  有效期：{document.permissions.validStart ?? "不限"} ~{" "}
+                  {document.permissions.validEnd ?? "不限"}
+                </p>
+              )}
+            </section>
+          </>
+        )}
+
+        {document.attachments.length > 0 && (
+          <>
+            <Separator />
+            <section className="p-4">
+              <div className="mb-2 flex items-center gap-2">
+                <Paperclip className="size-3.5 text-muted-foreground" />
+                <h3 className="text-[11px] font-semibold tracking-wide text-muted-foreground uppercase">
+                  嵌入附件
+                </h3>
+                <Badge variant="secondary" className="ml-auto">
+                  {document.attachments.length}
+                </Badge>
+              </div>
+              <ul className="space-y-1.5">
+                {document.attachments.map((att) => (
+                  <li
+                    key={`${att.id}-${att.fileLoc}`}
+                    className="flex items-center justify-between gap-2 rounded-lg border border-border/70 bg-muted/25 px-2.5 py-2 text-[11px]"
+                  >
+                    <div className="min-w-0">
+                      <p className="truncate font-medium" title={att.name}>
+                        {att.name || att.id}
+                      </p>
+                      <p className="text-[10px] text-muted-foreground">
+                        {formatFileSize(att.sizeBytes)}
+                        {att.format ? ` · ${att.format.toUpperCase()}` : ""}
+                        {!att.visible ? " · 隐藏" : ""}
+                      </p>
+                    </div>
+                    <Button
+                      variant="outline"
+                      size="icon-sm"
+                      disabled={savingAttachmentId === att.id}
+                      onClick={() => void handleSaveAttachment(att)}
+                      title="另存为附件"
+                      aria-label={`保存附件 ${att.name}`}
+                    >
+                      {savingAttachmentId === att.id ? (
+                        <LoaderCircle className="animate-spin" />
+                      ) : (
+                        <Download />
+                      )}
+                    </Button>
+                  </li>
+                ))}
+              </ul>
+              {attachmentNotice && (
+                <p className="mt-2 text-[11px] text-muted-foreground">
+                  {attachmentNotice}
+                </p>
+              )}
+            </section>
+          </>
+        )}
+
+        {document.customTags.length > 0 && (
+          <>
+            <Separator />
+            <section className="p-4">
+              <div className="mb-2 flex items-center gap-2">
+                <Tag className="size-3.5 text-muted-foreground" />
+                <h3 className="text-[11px] font-semibold tracking-wide text-muted-foreground uppercase">
+                  自定义标引
+                </h3>
+                <Badge variant="secondary" className="ml-auto">
+                  {document.customTags.length}
+                </Badge>
+              </div>
+              <div className="space-y-1.5">
+                {document.customTags.map((tag, idx) => (
+                  <CustomTagCard key={`${idx}-${tag.fileLoc}`} tag={tag} />
+                ))}
+              </div>
+            </section>
+          </>
+        )}
+
+        {document.annotations.length > 0 && (
+          <>
+            <Separator />
+            <section className="p-4">
+              <div className="mb-2 flex items-center gap-2">
+                <MessageSquare className="size-3.5 text-muted-foreground" />
+                <h3 className="text-[11px] font-semibold tracking-wide text-muted-foreground uppercase">
+                  页面批注
+                </h3>
+                <Badge variant="secondary" className="ml-auto">
+                  {document.annotations.length}
+                </Badge>
+              </div>
+              <ul className="space-y-1.5">
+                {document.annotations.map((annot) => (
+                  <li key={`${annot.id}-${annot.pageIndex ?? "x"}`}>
+                    <button
+                      type="button"
+                      disabled={annot.pageIndex === null}
+                      onClick={() =>
+                        annot.pageIndex !== null && goToPage(annot.pageIndex)
+                      }
+                      className="w-full rounded-lg border border-border/70 bg-muted/25 p-2 text-left text-[11px] transition-colors hover:bg-accent/60 disabled:cursor-default"
+                    >
+                      <div className="flex items-center justify-between gap-1.5">
+                        <span className="font-medium">
+                          {annot.annotType}
+                          {annot.subtype ? ` (${annot.subtype})` : ""}
+                        </span>
+                        <span className="shrink-0 text-[10px] text-muted-foreground">
+                          {annot.pageIndex !== null
+                            ? `第 ${annot.pageIndex + 1} 页`
+                            : "未知页"}
+                        </span>
+                      </div>
+                      {annot.remark && (
+                        <p className="mt-1 line-clamp-2 text-[11px] text-foreground/85">
+                          {annot.remark}
+                        </p>
+                      )}
+                      <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10px] text-muted-foreground">
+                        {annot.creator && <span>{annot.creator}</span>}
+                        {annot.lastModDate && <span>{annot.lastModDate}</span>}
+                        {!annot.visible && <Badge variant="secondary">隐藏</Badge>}
+                        {!annot.print && <Badge variant="warning">不打印</Badge>}
+                      </div>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          </>
+        )}
 
         <Separator />
 

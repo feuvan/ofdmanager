@@ -69,6 +69,20 @@ pub struct SesSignature {
     pub signature: Vec<u8>,
 }
 
+/// `SignerIdentifier` from CMS `SignerInfo` (RFC 5652 §5.3 / GM/T 0010).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CmsSignerId {
+    /// `IssuerAndSerialNumber` (`SEQUENCE { issuer Name, serialNumber INTEGER }`).
+    IssuerAndSerialNumber {
+        /// Raw DER TLV bytes of `issuer` (`Name`).
+        issuer_der: Vec<u8>,
+        /// Raw content bytes of `serialNumber` (`INTEGER`), with leading zero stripped when positive.
+        serial_bytes: Vec<u8>,
+    },
+    /// `subjectKeyIdentifier [0] IMPLICIT OCTET STRING`.
+    SubjectKeyIdentifier(Vec<u8>),
+}
+
 /// Decoded CMS `SignedData` (`GM/T 0010` SM2 SignedData or `RFC 5652` SignedData).
 #[derive(Debug, Clone)]
 pub struct CmsSignedData {
@@ -76,6 +90,8 @@ pub struct CmsSignedData {
     pub content_type_oid: String,
     /// X.509 certificates embedded in `SignedData.certificates [0]`.
     pub certificates: Vec<Vec<u8>>,
+    /// Signer identifier (`SignerInfo.sid`) used to select the signer certificate from `certificates`.
+    pub signer_id: Option<CmsSignerId>,
     /// Digest algorithm OID from `SignerInfo`.
     pub digest_alg_oid: String,
     /// Signature algorithm OID from `SignerInfo`.
@@ -89,6 +105,8 @@ pub struct CmsSignedData {
     pub encap_content: Option<Vec<u8>>,
     /// Raw signature octets from `SignerInfo.signature`.
     pub signature: Vec<u8>,
+    /// Total number of `SignerInfo` entries in `signerInfos`.
+    pub signer_info_count: usize,
 }
 
 // ---- minimal DER reader ----------------------------------------------------
@@ -465,6 +483,12 @@ fn decode_eseal(node: &Tlv) -> Option<SesSeal> {
     })
 }
 
+/// Decode a standalone `SESeal` DER blob (e.g. `Seal.esl`).
+pub fn decode_ses_seal_der(der: &[u8]) -> Option<SesSeal> {
+    let (outer, _) = read_tlv(der)?;
+    decode_eseal(&outer)
+}
+
 /// Decode a GM/T 0010 (`1.2.156.10197.6.1.4.2.2`) or RFC 5652
 /// (`1.2.840.113549.1.7.2`) CMS `SignedData` structure.
 pub fn decode_cms_signed_data(der: &[u8]) -> Option<CmsSignedData> {
@@ -523,8 +547,12 @@ pub fn decode_cms_signed_data(der: &[u8]) -> Option<CmsSignedData> {
     }
 
     let si_set = signer_infos_tlv?;
-    let signer_infos = children(si_set.content);
-    let first_si = signer_infos.first().filter(|t| t.tag == SEQUENCE)?;
+    let signer_infos: Vec<Tlv<'_>> = children(si_set.content)
+        .into_iter()
+        .filter(|t| t.tag == SEQUENCE)
+        .collect();
+    let signer_info_count = signer_infos.len();
+    let first_si = signer_infos.first()?;
     let si = children(first_si.content);
     // SignerInfo ::= SEQUENCE {
     //   version INTEGER,
@@ -538,6 +566,25 @@ pub fn decode_cms_signed_data(der: &[u8]) -> Option<CmsSignedData> {
     if si.len() < 5 {
         return None;
     }
+    let signer_id = match si[1].tag {
+        SEQUENCE => {
+            let ias = children(si[1].content);
+            if ias.len() >= 2 && ias[0].tag == SEQUENCE && ias[1].tag == INTEGER {
+                let mut serial = ias[1].content;
+                while serial.len() > 1 && serial[0] == 0 {
+                    serial = &serial[1..];
+                }
+                Some(CmsSignerId::IssuerAndSerialNumber {
+                    issuer_der: ias[0].raw.to_vec(),
+                    serial_bytes: serial.to_vec(),
+                })
+            } else {
+                None
+            }
+        }
+        0x80 => Some(CmsSignerId::SubjectKeyIdentifier(si[1].content.to_vec())),
+        _ => None,
+    };
     let digest_alg_oid = oid_value(&si[2])?;
     let mut idx = 3usize;
     let mut signed_attrs_set_der = None;
@@ -579,12 +626,14 @@ pub fn decode_cms_signed_data(der: &[u8]) -> Option<CmsSignedData> {
     Some(CmsSignedData {
         content_type_oid,
         certificates,
+        signer_id,
         digest_alg_oid,
         sign_alg_oid,
         signed_attrs_set_der,
         message_digest,
         encap_content,
         signature,
+        signer_info_count,
     })
 }
 

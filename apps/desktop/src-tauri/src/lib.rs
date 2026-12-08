@@ -3,7 +3,7 @@ mod print;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs::{File, OpenOptions},
-    io::{BufWriter, Read},
+    io::{BufWriter, Read, Write},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -14,7 +14,11 @@ use std::{
 use image::ImageEncoder;
 use ofd_core::{
     fonts::FontResolutionKind,
-    model::{OutlineItem, SignatureType},
+    geom::Rect,
+    model::{
+        Action, ActionEvent, ActionKind, GotoTarget, GraphicObject, OutlineItem, RegionArea,
+        RegionSegment, SignatureType,
+    },
     render::{DocumentRenderer, RenderLimits, RenderOptions, RenderSession},
     sign::{CryptoStatus, DigestStatus, SignatureFormat, TrustStatus},
     text::{
@@ -194,6 +198,7 @@ struct PageSummary {
 struct OutlineNode {
     title: String,
     page_index: Option<usize>,
+    expanded: bool,
     children: Vec<OutlineNode>,
 }
 
@@ -202,6 +207,89 @@ struct OutlineNode {
 struct FontSubstitutionDto {
     declared_family: String,
     resolved_family: String,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CustomDataDto {
+    name: String,
+    value: String,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PermissionsDto {
+    edit: bool,
+    annot: bool,
+    export: bool,
+    signature: bool,
+    watermark: bool,
+    print_screen: bool,
+    printable: bool,
+    print_copies: i32,
+    valid_start: Option<String>,
+    valid_end: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct VPreferencesDto {
+    page_mode: Option<String>,
+    page_layout: Option<String>,
+    tab_display: Option<String>,
+    hide_toolbar: bool,
+    hide_menubar: bool,
+    hide_window_ui: bool,
+    zoom_mode: Option<String>,
+    zoom: Option<f32>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AttachmentDto {
+    id: String,
+    name: String,
+    format: Option<String>,
+    creation_date: Option<String>,
+    mod_date: Option<String>,
+    size_bytes: usize,
+    visible: bool,
+    usage: String,
+    file_loc: String,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CustomTagDto {
+    namespace: String,
+    schema_loc: Option<String>,
+    file_loc: String,
+    preview: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AnnotationDto {
+    id: u64,
+    page_index: Option<usize>,
+    annot_type: String,
+    subtype: Option<String>,
+    creator: String,
+    last_mod_date: String,
+    remark: Option<String>,
+    visible: bool,
+    print: bool,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PageLinkDto {
+    page_index: usize,
+    rects: Vec<RectDto>,
+    kind: &'static str,
+    target_page_index: Option<usize>,
+    uri: Option<String>,
+    attach_id: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -216,9 +304,20 @@ struct DocumentSummary {
     title: Option<String>,
     author: Option<String>,
     subject: Option<String>,
+    abstract_text: Option<String>,
     creator: Option<String>,
     creation_date: Option<String>,
+    mod_date: Option<String>,
     doc_id: Option<String>,
+    doc_usage: Option<String>,
+    keywords: Vec<String>,
+    custom_datas: Vec<CustomDataDto>,
+    permissions: Option<PermissionsDto>,
+    v_preferences: Option<VPreferencesDto>,
+    attachments: Vec<AttachmentDto>,
+    custom_tags: Vec<CustomTagDto>,
+    annotations: Vec<AnnotationDto>,
+    page_links: Vec<PageLinkDto>,
     warning_count: usize,
     signature_count: usize,
     seal_count: usize,
@@ -640,11 +739,27 @@ async fn search_document(
     .map_err(|e| format!("文档搜索任务异常：{e}"))?
 }
 
+fn signature_parse_warnings(document: &ofd_core::model::Document) -> Vec<&str> {
+    document
+        .warnings
+        .iter()
+        .map(String::as_str)
+        .filter(|w| w.starts_with("Signatures ") || w.starts_with("Signature "))
+        .collect()
+}
+
 #[tauri::command]
 async fn verify_document(state: State<'_, AppState>) -> Result<Vec<SignatureReportDto>, String> {
     let loaded = current_document(state.inner())?;
     tauri::async_runtime::spawn_blocking(move || {
         let document = loaded.document();
+        let sig_warnings = signature_parse_warnings(document);
+        if !sig_warnings.is_empty() {
+            return Err(format!(
+                "签名元数据解析不完整，无法完成校验：{}",
+                sig_warnings.join("；")
+            ));
+        }
         let reports = ofd_core::sign::verify(loaded.bytes.clone(), &document.signatures)
             .map_err(|error| format!("签名校验失败：{error}"))?;
         Ok(reports.into_iter().map(signature_report_to_dto).collect())
@@ -663,6 +778,13 @@ async fn export_verification_report(
     let output = PathBuf::from(path);
     tauri::async_runtime::spawn_blocking(move || {
         let document = loaded.document();
+        let sig_warnings = signature_parse_warnings(document);
+        if !sig_warnings.is_empty() {
+            return Err(format!(
+                "签名元数据解析不完整，无法生成验签报告：{}",
+                sig_warnings.join("；")
+            ));
+        }
         let reports = ofd_core::sign::verify(loaded.bytes.clone(), &document.signatures)
             .map_err(|e| format!("无法校验签名以生成报告：{e}"))?;
         let file_name = loaded
@@ -784,6 +906,7 @@ async fn export_pdf(
             request.dpi,
             request.quality,
             searchable,
+            false,
             page_indices,
             Some(&cancel_flag),
             |current, total| {
@@ -846,6 +969,7 @@ async fn print_document(
             target_dpi,
             94,
             false,
+            true,
             page_indices,
             None,
             |_, _| {},
@@ -1017,6 +1141,7 @@ async fn start_batch_export(
                 request.dpi,
                 request.quality,
                 request.searchable,
+                false,
                 None,
                 Some(&cancel_flag),
                 |_, _| {},
@@ -1178,6 +1303,82 @@ fn summarize_document(loaded: &LoadedDocument) -> Result<DocumentSummary, String
         })
         .collect::<Result<Vec<_>, String>>()?;
     let metadata = &document.metadata;
+    let mut page_id_to_index = HashMap::with_capacity(document.pages.len());
+    for (idx, page) in document.pages.iter().enumerate() {
+        page_id_to_index.entry(page.id).or_insert(idx);
+    }
+
+    let custom_datas = metadata
+        .custom_datas
+        .iter()
+        .map(|(name, value)| CustomDataDto {
+            name: name.clone(),
+            value: value.clone(),
+        })
+        .collect();
+    let permissions = document.permissions.as_ref().map(|p| PermissionsDto {
+        edit: p.edit,
+        annot: p.annot,
+        export: p.export,
+        signature: p.signature,
+        watermark: p.watermark,
+        print_screen: p.print_screen,
+        printable: p.printable,
+        print_copies: p.print_copies,
+        valid_start: p.valid_start.clone(),
+        valid_end: p.valid_end.clone(),
+    });
+    let v_preferences = document.v_preferences.as_ref().map(|v| VPreferencesDto {
+        page_mode: v.page_mode.clone(),
+        page_layout: v.page_layout.clone(),
+        tab_display: v.tab_display.clone(),
+        hide_toolbar: v.hide_toolbar,
+        hide_menubar: v.hide_menubar,
+        hide_window_ui: v.hide_window_ui,
+        zoom_mode: v.zoom_mode.clone(),
+        zoom: v.zoom,
+    });
+    let attachments = document
+        .attachments
+        .iter()
+        .map(|a| AttachmentDto {
+            id: a.id.clone(),
+            name: a.name.clone(),
+            format: a.format.clone(),
+            creation_date: a.creation_date.clone(),
+            mod_date: a.mod_date.clone(),
+            size_bytes: a.data.len(),
+            visible: a.visible,
+            usage: a.usage.clone(),
+            file_loc: a.file_loc.clone(),
+        })
+        .collect();
+    let custom_tags = document
+        .custom_tags
+        .iter()
+        .map(|t| CustomTagDto {
+            namespace: t.namespace.clone(),
+            schema_loc: t.schema_loc.clone(),
+            file_loc: t.file_loc.clone(),
+            preview: t.content.as_deref().map(|s| truncate_chars(s.trim(), 2000)),
+        })
+        .collect();
+    let annotations = document
+        .annotations
+        .iter()
+        .map(|a| AnnotationDto {
+            id: a.id,
+            page_index: page_id_to_index.get(&a.page_id).copied(),
+            annot_type: a.annot_type.clone(),
+            subtype: a.subtype.clone(),
+            creator: a.creator.clone(),
+            last_mod_date: a.last_mod_date.clone(),
+            remark: a.remark.clone(),
+            visible: a.visible,
+            print: a.print,
+        })
+        .collect();
+    let page_links = extract_page_links(loaded, &page_id_to_index);
 
     Ok(DocumentSummary {
         file_path: loaded.file_path.to_string_lossy().into_owned(),
@@ -1193,9 +1394,20 @@ fn summarize_document(loaded: &LoadedDocument) -> Result<DocumentSummary, String
         title: metadata.title.clone(),
         author: metadata.author.clone(),
         subject: metadata.subject.clone(),
+        abstract_text: metadata.abstract_text.clone(),
         creator: metadata.creator.clone(),
         creation_date: metadata.creation_date.clone(),
+        mod_date: metadata.mod_date.clone(),
         doc_id: metadata.doc_id.clone(),
+        doc_usage: metadata.doc_usage.clone(),
+        keywords: metadata.keywords.clone(),
+        custom_datas,
+        permissions,
+        v_preferences,
+        attachments,
+        custom_tags,
+        annotations,
+        page_links,
         warning_count: document.warnings.len(),
         signature_count: document.signatures.len(),
         seal_count: document.seals.len(),
@@ -1211,8 +1423,285 @@ fn outline_node(item: &OutlineItem) -> OutlineNode {
     OutlineNode {
         title: item.title.clone(),
         page_index: item.page_index,
+        expanded: item.expanded,
         children: item.children.iter().map(outline_node).collect(),
     }
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
+}
+
+fn region_area_bounds(area: &RegionArea) -> Option<Rect> {
+    let mut min_x = area.start.x;
+    let mut max_x = area.start.x;
+    let mut min_y = area.start.y;
+    let mut max_y = area.start.y;
+    let mut extend = |x: f32, y: f32| {
+        if x.is_finite() && y.is_finite() {
+            min_x = min_x.min(x);
+            max_x = max_x.max(x);
+            min_y = min_y.min(y);
+            max_y = max_y.max(y);
+        }
+    };
+    for seg in &area.segments {
+        match seg {
+            RegionSegment::Move(p) | RegionSegment::Line(p) => extend(p.x, p.y),
+            RegionSegment::QuadraticBezier { p1, p2 } => {
+                extend(p1.x, p1.y);
+                extend(p2.x, p2.y);
+            }
+            RegionSegment::CubicBezier { p1, p2, p3 } => {
+                if let Some(p1) = p1 {
+                    extend(p1.x, p1.y);
+                }
+                if let Some(p2) = p2 {
+                    extend(p2.x, p2.y);
+                }
+                extend(p3.x, p3.y);
+            }
+            RegionSegment::Arc { end, .. } => extend(end.x, end.y),
+            RegionSegment::Close => {}
+        }
+    }
+    let w = max_x - min_x;
+    let h = max_y - min_y;
+    if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 {
+        Some(Rect::new(min_x, min_y, w, h))
+    } else {
+        None
+    }
+}
+
+fn extract_action_links(
+    actions: &[Action],
+    page_index: usize,
+    page_origin: (f32, f32),
+    host_boundary: Option<Rect>,
+    document: &ofd_core::Document,
+    page_id_to_index: &HashMap<u64, usize>,
+    out: &mut Vec<PageLinkDto>,
+) {
+    let (ox, oy) = host_boundary.map(|b| (b.x, b.y)).unwrap_or((0.0, 0.0));
+    for action in actions {
+        if action.event != ActionEvent::Click {
+            continue;
+        }
+        let rects: Vec<RectDto> = if let Some(region) = &action.region {
+            region
+                .areas
+                .iter()
+                .filter_map(region_area_bounds)
+                .map(|r| RectDto {
+                    x: r.x + ox - page_origin.0,
+                    y: r.y + oy - page_origin.1,
+                    w: r.w,
+                    h: r.h,
+                })
+                .collect()
+        } else if let Some(b) = host_boundary {
+            if b.w.is_finite() && b.h.is_finite() && b.w > 0.0 && b.h > 0.0 {
+                vec![RectDto {
+                    x: b.x - page_origin.0,
+                    y: b.y - page_origin.1,
+                    w: b.w,
+                    h: b.h,
+                }]
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        if rects.is_empty() {
+            continue;
+        }
+        match &action.kind {
+            ActionKind::Goto(GotoTarget::Dest(dest)) => {
+                if let Some(&target_page) = page_id_to_index.get(&dest.page_id) {
+                    out.push(PageLinkDto {
+                        page_index,
+                        rects,
+                        kind: "goto",
+                        target_page_index: Some(target_page),
+                        uri: None,
+                        attach_id: None,
+                    });
+                }
+            }
+            ActionKind::Goto(GotoTarget::Bookmark(name)) => {
+                let target_page = document
+                    .bookmarks
+                    .iter()
+                    .find(|b| b.name == *name)
+                    .and_then(|b| b.dest.as_ref())
+                    .and_then(|d| page_id_to_index.get(&d.page_id).copied());
+                if let Some(target_page) = target_page {
+                    out.push(PageLinkDto {
+                        page_index,
+                        rects,
+                        kind: "goto",
+                        target_page_index: Some(target_page),
+                        uri: None,
+                        attach_id: None,
+                    });
+                }
+            }
+            ActionKind::Uri(uri_action) => {
+                let uri = &uri_action.uri;
+                let resolved = match uri_action.base.as_deref() {
+                    Some(b) if !uri.contains("://") && !b.is_empty() => {
+                        format!(
+                            "{}{}",
+                            b.trim_end_matches('/'),
+                            if uri.starts_with('/') {
+                                uri.clone()
+                            } else {
+                                format!("/{uri}")
+                            }
+                        )
+                    }
+                    _ => uri.clone(),
+                };
+                if !resolved.trim().is_empty() {
+                    out.push(PageLinkDto {
+                        page_index,
+                        rects,
+                        kind: "uri",
+                        target_page_index: None,
+                        uri: Some(resolved),
+                        attach_id: None,
+                    });
+                }
+            }
+            ActionKind::GotoAttachment(att) => {
+                if !att.attach_id.trim().is_empty() {
+                    out.push(PageLinkDto {
+                        page_index,
+                        rects,
+                        kind: "gotoA",
+                        target_page_index: None,
+                        uri: None,
+                        attach_id: Some(att.attach_id.clone()),
+                    });
+                }
+            }
+            ActionKind::Sound(_) | ActionKind::Movie(_) | ActionKind::Other(_) => {}
+        }
+    }
+}
+
+fn collect_object_links(
+    objects: &[GraphicObject],
+    page_index: usize,
+    page_origin: (f32, f32),
+    document: &ofd_core::Document,
+    page_id_to_index: &HashMap<u64, usize>,
+    out: &mut Vec<PageLinkDto>,
+) {
+    for obj in objects {
+        match obj {
+            GraphicObject::Text(t) => extract_action_links(
+                &t.common.actions,
+                page_index,
+                page_origin,
+                Some(t.common.boundary),
+                document,
+                page_id_to_index,
+                out,
+            ),
+            GraphicObject::Path(p) => extract_action_links(
+                &p.common.actions,
+                page_index,
+                page_origin,
+                Some(p.common.boundary),
+                document,
+                page_id_to_index,
+                out,
+            ),
+            GraphicObject::Image(i) => extract_action_links(
+                &i.common.actions,
+                page_index,
+                page_origin,
+                Some(i.common.boundary),
+                document,
+                page_id_to_index,
+                out,
+            ),
+            GraphicObject::Composite(c) => extract_action_links(
+                &c.common.actions,
+                page_index,
+                page_origin,
+                Some(c.common.boundary),
+                document,
+                page_id_to_index,
+                out,
+            ),
+            GraphicObject::Group(children) => collect_object_links(
+                children,
+                page_index,
+                page_origin,
+                document,
+                page_id_to_index,
+                out,
+            ),
+        }
+    }
+}
+
+fn extract_page_links(
+    loaded: &LoadedDocument,
+    page_id_to_index: &HashMap<u64, usize>,
+) -> Vec<PageLinkDto> {
+    let document = loaded.document();
+    let mut links = Vec::new();
+    for (page_index, page) in document.pages.iter().enumerate() {
+        let origin = loaded
+            .page_area(page_index)
+            .map(|r| (r.x, r.y))
+            .unwrap_or((0.0, 0.0));
+        extract_action_links(
+            &page.actions,
+            page_index,
+            origin,
+            None,
+            document,
+            page_id_to_index,
+            &mut links,
+        );
+        for layer in &page.layers {
+            collect_object_links(
+                &layer.objects,
+                page_index,
+                origin,
+                document,
+                page_id_to_index,
+                &mut links,
+            );
+        }
+        for annot in document
+            .annotations
+            .iter()
+            .filter(|a| a.page_id == page.id && a.visible)
+        {
+            collect_object_links(
+                &annot.objects,
+                page_index,
+                origin,
+                document,
+                page_id_to_index,
+                &mut links,
+            );
+        }
+    }
+    links
 }
 
 fn page_text_to_dto(pt: &ofd_core::text::PageText) -> PageTextDto {
@@ -1339,6 +1828,7 @@ fn export_loaded_streaming_pdf<F>(
     dpi: f32,
     quality: u8,
     searchable_text: bool,
+    for_print: bool,
     page_indices: Option<Vec<usize>>,
     cancel: Option<&AtomicBool>,
     mut on_progress: F,
@@ -1367,6 +1857,7 @@ where
             max_page_pixels: 36 * 1024 * 1024,
             ..RenderLimits::default()
         },
+        for_print,
         title,
     };
 
@@ -1931,6 +2422,68 @@ fn build_app_menu(app: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<tau
 }
 
 #[tauri::command]
+fn save_attachment(
+    attachment_id: String,
+    dest_path: String,
+    state: State<'_, AppState>,
+) -> Result<u64, String> {
+    let loaded = current_document(state.inner())?;
+    let trimmed = dest_path.trim();
+    if trimmed.is_empty() {
+        return Err("保存路径不能为空".to_string());
+    }
+    let attachment = loaded
+        .document()
+        .attachments
+        .iter()
+        .find(|a| a.id == attachment_id)
+        .or_else(|| {
+            loaded
+                .document()
+                .attachments
+                .iter()
+                .find(|a| a.name == attachment_id)
+        })
+        .ok_or_else(|| format!("未找到附件 {attachment_id}"))?;
+    atomic_write(Path::new(trimmed), |file| {
+        file.write_all(&attachment.data)
+            .map_err(|error| format!("写入附件内容失败：{error}"))
+    })
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.starts_with("https://") || lower.starts_with("http://"))
+        || trimmed.chars().any(char::is_control)
+    {
+        return Err("仅允许打开合法的 http:// 或 https:// 链接".to_string());
+    }
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("open");
+        c.arg("--").arg(trimmed);
+        c
+    };
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("rundll32.exe");
+        c.arg("url.dll,FileProtocolHandler").arg(trimmed);
+        c
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut cmd = {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(trimmed);
+        c
+    };
+    cmd.spawn()
+        .map_err(|err| format!("无法打开外部链接 {trimmed}: {err}"))?;
+    Ok(())
+}
+
+#[tauri::command]
 fn open_path(path: String) -> Result<(), String> {
     let canonical = canonicalize_existing_path(&path)?;
     #[cfg(target_os = "macos")]
@@ -2025,6 +2578,8 @@ pub fn run() {
             cancel_export,
             print_document,
             start_batch_export,
+            save_attachment,
+            open_external_url,
             open_path,
             reveal_item_in_dir,
         ])
@@ -2139,9 +2694,18 @@ mod tests {
             std::env::temp_dir().join(format!("ofd-manager-searchable-{}.pdf", std::process::id()));
         let _cleanup = Cleanup(output.clone());
         let loaded = load_document(fixture, None).unwrap();
-        let res =
-            export_loaded_streaming_pdf(&loaded, &output, 150.0, 90, true, None, None, |_, _| {})
-                .unwrap();
+        let res = export_loaded_streaming_pdf(
+            &loaded,
+            &output,
+            150.0,
+            90,
+            true,
+            false,
+            None,
+            None,
+            |_, _| {},
+        )
+        .unwrap();
         assert_eq!(res.page_count, 1);
         assert!(res.searchable);
         let bytes = std::fs::read(&output).unwrap();

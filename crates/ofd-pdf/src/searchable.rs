@@ -43,6 +43,9 @@ pub struct PdfExportOptions {
     pub text_layer_font: Option<Arc<Vec<u8>>>,
     /// Per-page rasterization resource limits.
     pub render_limits: RenderLimits,
+    /// Render in print mode (excludes annotations marked `Print="false"` per
+    /// GB/T 33190 §15.2). Defaults to `false`.
+    pub for_print: bool,
     /// Optional explicit PDF title (defaults to OFD metadata title).
     pub title: Option<String>,
 }
@@ -58,6 +61,7 @@ impl Default for PdfExportOptions {
             fallback_fonts: Vec::new(),
             text_layer_font: None,
             render_limits: RenderLimits::default(),
+            for_print: false,
             title: None,
         }
     }
@@ -247,6 +251,7 @@ where
 
     let render_opts = RenderOptions {
         fallback_fonts: options.fallback_fonts.clone(),
+        for_print: options.for_print,
         limits: options.render_limits.clone(),
         ..Default::default()
     };

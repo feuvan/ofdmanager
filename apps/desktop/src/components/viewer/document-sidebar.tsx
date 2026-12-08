@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { ChevronRight, FileStack, ListTree } from "lucide-react";
+import { ChevronDown, ChevronRight, FileStack, ListTree } from "lucide-react";
 
 import { Skeleton } from "@/components/ui/skeleton";
 import { renderPage, type OutlineNode } from "@/lib/tauri";
@@ -130,6 +130,57 @@ function PageThumbnail({
   );
 }
 
+function OutlineBranch({
+  node,
+  depth,
+}: {
+  node: OutlineNode;
+  depth: number;
+}) {
+  const goToPage = useViewerStore((state) => state.goToPage);
+  const [expanded, setExpanded] = useState(node.expanded);
+  const hasChildren = node.children.length > 0;
+
+  return (
+    <div>
+      <div
+        className="flex min-h-8 w-full items-center gap-0.5 rounded-md pr-2 text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+        style={{ paddingLeft: `${8 + depth * 14}px` }}
+      >
+        {hasChildren ? (
+          <button
+            type="button"
+            onClick={() => setExpanded((value) => !value)}
+            aria-label={expanded ? "折叠子目录" : "展开子目录"}
+            aria-expanded={expanded}
+            className="grid size-5 shrink-0 place-items-center rounded hover:bg-black/5 dark:hover:bg-white/10"
+          >
+            {expanded ? (
+              <ChevronDown className="size-3 opacity-70" />
+            ) : (
+              <ChevronRight className="size-3 opacity-70" />
+            )}
+          </button>
+        ) : (
+          <span className="size-5 shrink-0" />
+        )}
+        <button
+          type="button"
+          disabled={node.pageIndex === null}
+          onClick={() => node.pageIndex !== null && goToPage(node.pageIndex)}
+          className="min-w-0 flex-1 truncate py-1.5 text-left disabled:cursor-default disabled:opacity-70"
+          title={node.title}
+        >
+          {node.title}
+        </button>
+      </div>
+      {hasChildren && expanded && (
+        <OutlineTree nodes={node.children} depth={depth + 1} />
+      )}
+    </div>
+  );
+}
+
 function OutlineTree({
   nodes,
   depth = 0,
@@ -137,24 +188,12 @@ function OutlineTree({
   nodes: OutlineNode[];
   depth?: number;
 }) {
-  const goToPage = useViewerStore((state) => state.goToPage);
-
   return nodes.map((node, index) => (
-    <div key={`${depth}-${index}-${node.title}`}>
-      <button
-        type="button"
-        disabled={node.pageIndex === null}
-        onClick={() => node.pageIndex !== null && goToPage(node.pageIndex)}
-        className="flex min-h-9 w-full items-center gap-1.5 rounded-md pr-2 text-left text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:cursor-default disabled:opacity-70"
-        style={{ paddingLeft: `${10 + depth * 14}px` }}
-      >
-        <ChevronRight className="size-3 shrink-0 opacity-50" />
-        <span className="truncate">{node.title}</span>
-      </button>
-      {node.children.length > 0 && (
-        <OutlineTree nodes={node.children} depth={depth + 1} />
-      )}
-    </div>
+    <OutlineBranch
+      key={`${depth}-${index}-${node.title}`}
+      node={node}
+      depth={depth}
+    />
   ));
 }
 
@@ -216,7 +255,7 @@ export function DocumentSidebar() {
             ))}
           </div>
         ) : document.outline.length > 0 ? (
-          <OutlineTree nodes={document.outline} />
+          <OutlineTree key={document.filePath} nodes={document.outline} />
         ) : (
           <div className="grid place-items-center px-3 py-16 text-center">
             <ListTree className="mb-3 size-6 text-muted-foreground/50" />

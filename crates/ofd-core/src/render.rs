@@ -148,6 +148,9 @@ pub struct RenderOptions {
     /// default remains best-effort for viewer use; validation and CLI `--strict`
     /// should enable this.
     pub strict: bool,
+    /// Render for printing (GB/T 33190 §15.2): excludes annotations marked
+    /// `Print="false"`. Defaults to `false` (screen display).
+    pub for_print: bool,
     /// Memory/work limits applied during rendering.
     pub limits: RenderLimits,
 }
@@ -208,6 +211,7 @@ struct SessionState {
     transparent_background: bool,
     stem_darkening: f32,
     strict: bool,
+    for_print: bool,
     limits: RenderLimits,
     decoded_images: HashMap<u64, (Option<Arc<image::RgbaImage>>, u64)>,
     decoded_seals: HashMap<SealCacheKey, (Arc<Pixmap>, u64)>,
@@ -354,6 +358,7 @@ impl SessionState {
             transparent_background: opts.transparent_background,
             stem_darkening: opts.text_stem_darkening.max(0.0),
             strict: opts.strict,
+            for_print: opts.for_print,
             limits: opts.limits,
             decoded_images: HashMap::new(),
             decoded_seals: HashMap::new(),
@@ -450,9 +455,8 @@ impl SessionState {
             .pages
             .get(page_index)
             .ok_or_else(|| OfdError::Malformed(format!("no page {page_index}")))?;
-        let area = page
-            .area
-            .unwrap_or(doc.page_area)
+        let page_area = page.area.unwrap_or(doc.page_area);
+        let area = page_area
             .render_box()
             .ok_or_else(|| OfdError::Malformed("page has no area".into()))?;
 
@@ -487,6 +491,35 @@ impl SessionState {
         if !self.transparent_background {
             pixmap.fill(tiny_skia::Color::WHITE);
         }
+
+        // GB/T 33190 §7.5 Table 7: ApplicationBox defines the display/print area
+        // inside PhysicalBox. Regions outside PhysicalBox are ignored; if
+        // ApplicationBox lies completely outside PhysicalBox, the page is blank.
+        let app_clip_px = match (page_area.physical_box, page_area.application_box) {
+            (Some(phys), Some(app)) if valid_rect(app) => {
+                let ix0 = phys.x.max(app.x);
+                let iy0 = phys.y.max(app.y);
+                let ix1 = (phys.x + phys.w).min(app.x + app.w);
+                let iy1 = (phys.y + phys.h).min(app.y + app.h);
+                if ix1 <= ix0 || iy1 <= iy0 {
+                    return Ok(Bitmap {
+                        width,
+                        height,
+                        rgba: pixmap_into_straight_rgba(pixmap),
+                    });
+                }
+                let x0 = ((ix0 - area.x) * scale).floor().clamp(0.0, width as f32) as u32;
+                let y0 = ((iy0 - area.y) * scale).floor().clamp(0.0, height as f32) as u32;
+                let x1 = ((ix1 - area.x) * scale).ceil().clamp(0.0, width as f32) as u32;
+                let y1 = ((iy1 - area.y) * scale).ceil().clamp(0.0, height as f32) as u32;
+                if x0 > 0 || y0 > 0 || x1 < width || y1 < height {
+                    Some((x0, y0, x1, y1))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
 
         let frame = RenderFrame {
             // Page-space (mm) -> device (px). Object transforms are pre-concatenated.
@@ -523,11 +556,59 @@ impl SessionState {
         }
 
         // Page annotations (watermarks, stamps) over the content.
-        for annot in doc
-            .annotations
-            .iter()
-            .filter(|annotation| annotation.page_id == page.id && annotation.visible)
-        {
+        // Per GB/T 33190 §15.2: honor Visible, exclude Print="false" when
+        // rendering for print, and clip appearance objects to Appearance/@Boundary
+        // when specified.
+        let for_print = ctx.session.for_print;
+        for annot in doc.annotations.iter().filter(|annotation| {
+            annotation.page_id == page.id && annotation.visible && (!for_print || annotation.print)
+        }) {
+            if annot.objects.is_empty() {
+                continue;
+            }
+            if let Some(boundary) = annot.appearance_boundary.filter(|r| valid_rect(*r)) {
+                let covers_page = boundary.x <= area.x
+                    && boundary.y <= area.y
+                    && boundary.x + boundary.w >= area.x + area.w
+                    && boundary.y + boundary.h >= area.y + area.h;
+                if !covers_page {
+                    if let Some(rect) = tiny_skia::Rect::from_xywh(
+                        boundary.x - area.x,
+                        boundary.y - area.y,
+                        boundary.w,
+                        boundary.h,
+                    ) {
+                        let mut pb = PathBuilder::new();
+                        pb.push_rect(rect);
+                        if let Some(clip_path) = pb.finish() {
+                            let mut clip_mask = ctx.new_mask()?;
+                            clip_mask.fill_path(
+                                &clip_path,
+                                SkFillRule::Winding,
+                                true,
+                                ctx.frame.base,
+                            );
+                            let mut offscreen = Pixmap::new(width, height).ok_or_else(|| {
+                                OfdError::ResourceLimit(
+                                    "could not allocate annotation surface".into(),
+                                )
+                            })?;
+                            for obj in &annot.objects {
+                                ctx.paint_object(&mut offscreen, obj, &[])?;
+                            }
+                            pixmap.draw_pixmap(
+                                0,
+                                0,
+                                offscreen.as_ref(),
+                                &PixmapPaint::default(),
+                                Transform::identity(),
+                                Some(&clip_mask),
+                            );
+                            continue;
+                        }
+                    }
+                }
+            }
             for obj in &annot.objects {
                 ctx.paint_object(&mut pixmap, obj, &[])?;
             }
@@ -536,6 +617,29 @@ impl SessionState {
         // Electronic seal stamps placed on this page (drawn on top).
         for seal in doc.seals.iter().filter(|s| s.page_id == page.id) {
             ctx.paint_seal(&mut pixmap, seal)?;
+        }
+
+        if let Some((x0, y0, x1, y1)) = app_clip_px {
+            let bg = if self.transparent_background {
+                tiny_skia::PremultipliedColorU8::TRANSPARENT
+            } else {
+                tiny_skia::PremultipliedColorU8::from_rgba(255, 255, 255, 255).unwrap()
+            };
+            let w = width as usize;
+            let pixels = pixmap.pixels_mut();
+            for y in 0..height {
+                let row = y as usize * w;
+                if y < y0 || y >= y1 {
+                    pixels[row..row + w].fill(bg);
+                } else {
+                    if x0 > 0 {
+                        pixels[row..row + x0 as usize].fill(bg);
+                    }
+                    if x1 < width {
+                        pixels[row + x1 as usize..row + w].fill(bg);
+                    }
+                }
+            }
         }
 
         Ok(Bitmap {
@@ -646,6 +750,10 @@ struct ColorPaintContext<'a> {
     path: Option<&'a SkPath>,
     transform: Transform,
     fill_rule: Option<SkFillRule>,
+    /// Extra object-space padding around `path.bounds()` needed when painting a
+    /// stroke with a gradient shader (prevents zero-height horizontal/vertical
+    /// stroked lines from collapsing and avoids edge-clamping wide strokes).
+    stroke_pad: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -785,7 +893,7 @@ impl<'s, 'a> RenderCtx<'s, 'a> {
                         area.draw_param,
                         inherited_dps,
                     );
-                    let stroke = self.stroke_for(&path.common, sources)?;
+                    let stroke = self.stroke_for(&path.common, sources, transform)?;
                     if let Some(outline) = shape.stroke(&stroke, 1.0) {
                         area_mask.fill_path(&outline, SkFillRule::Winding, true, transform);
                     }
@@ -808,7 +916,7 @@ impl<'s, 'a> RenderCtx<'s, 'a> {
                         area.draw_param,
                         inherited_dps,
                     );
-                    let stroke = self.stroke_for(&text.common, sources)?;
+                    let stroke = self.stroke_for(&text.common, sources, transform)?;
                     if let Some(outline) = shape.stroke(&stroke, 1.0) {
                         area_mask.fill_path(&outline, SkFillRule::Winding, true, transform);
                     }
@@ -1194,81 +1302,176 @@ impl<'s, 'a> RenderCtx<'s, 'a> {
         Ok(builder.finish())
     }
 
+    /// Allocate an offscreen surface of the current frame size when a single
+    /// graphic object with `Alpha < 255` performs multiple overlapping paint
+    /// passes (e.g. fill + stroke or image + border), so the object composites
+    /// once at its object-level alpha without double-blending overlapping pixels
+    /// (GB/T 33190 §8.5).
+    fn begin_object_alpha_surface(&mut self) -> Result<Option<(Pixmap, u64)>> {
+        let surface_pixels = u64::from(self.frame.size.0) * u64::from(self.frame.size.1);
+        let next_surface_pixels = self
+            .composite_surface_pixels
+            .checked_add(surface_pixels)
+            .ok_or_else(|| OfdError::ResourceLimit("object alpha surface size overflow".into()))?;
+        if next_surface_pixels > self.session.limits.max_composite_surface_pixels {
+            return Ok(None);
+        }
+        let Some(offscreen) = Pixmap::new(self.frame.size.0, self.frame.size.1) else {
+            return Err(OfdError::ResourceLimit(
+                "could not allocate object alpha surface".into(),
+            ));
+        };
+        self.composite_surface_pixels = next_surface_pixels;
+        Ok(Some((offscreen, surface_pixels)))
+    }
+
+    fn finish_object_alpha_surface(
+        &mut self,
+        pixmap: &mut Pixmap,
+        offscreen: Pixmap,
+        surface_pixels: u64,
+        alpha: u8,
+        mask: Option<&Mask>,
+    ) {
+        self.composite_surface_pixels -= surface_pixels;
+        let paint = PixmapPaint {
+            opacity: alpha as f32 / 255.0,
+            quality: FilterQuality::Nearest,
+            ..Default::default()
+        };
+        pixmap.draw_pixmap(
+            0,
+            0,
+            offscreen.as_ref(),
+            &paint,
+            Transform::identity(),
+            mask,
+        );
+    }
+
     fn paint_text(
         &mut self,
         pixmap: &mut Pixmap,
         t: &TextObject,
         inherited_dps: &[u64],
     ) -> Result<()> {
+        let alpha = t.common.alpha;
+        if alpha == 0 {
+            return Ok(());
+        }
         let Some(path) = self.build_text_path(t)? else {
             return Ok(());
         };
         let transform = self.object_transform(&t.common);
         let mask = self.object_mask(&t.common, inherited_dps)?;
         let sources = DrawParamSources::object(t.common.draw_param, inherited_dps);
-        let alpha = t.common.alpha;
-        if t.fill {
-            let fill = match t.fill_color.clone() {
+
+        let fill_color = if t.fill {
+            Some(match t.fill_color.clone() {
                 Some(color) => color,
                 None => self
                     .dp_fill(sources)?
                     .unwrap_or_else(|| Color::BLACK.into()),
-            };
-            let stem_darkening = self.session.stem_darkening;
-            let font_size = t.font_size;
-            self.with_paint_for_color(
-                &fill,
-                alpha,
-                ColorPaintContext {
-                    common: &t.common,
-                    path: Some(&path),
-                    transform,
-                    fill_rule: Some(SkFillRule::Winding),
-                },
-                |paint| {
-                    pixmap.fill_path(&path, paint, SkFillRule::Winding, transform, mask.as_ref());
-                    // Optional stem-darkening (opt-in, non-standard): outline the
-                    // filled glyphs with a hairline of the same ink so thin CJK
-                    // strokes can match heavier system rasterizers. The OFD
-                    // `@Weight` is a font-selection hint, not a synthetic-bold
-                    // instruction, so it is NOT emboldened here.
-                    if stem_darkening > 0.0 {
-                        let width = font_size * stem_darkening;
-                        if width > 0.0 {
-                            let sk = Stroke {
-                                width,
-                                line_join: SkLineJoin::Round,
-                                ..Default::default()
-                            };
-                            pixmap.stroke_path(&path, paint, &sk, transform, mask.as_ref());
-                        }
-                    }
-                },
-            )?;
-        }
-        if t.stroke {
-            let stroke = match t.stroke_color.clone() {
+            })
+        } else {
+            None
+        };
+        let stroke_color = if t.stroke {
+            match t.stroke_color.clone() {
                 Some(color) => Some(color),
                 None => self.dp_stroke(sources)?,
+            }
+        } else {
+            None
+        };
+
+        let stem_darkening = self.session.stem_darkening;
+        let needs_offscreen =
+            alpha < 255 && fill_color.is_some() && (stroke_color.is_some() || stem_darkening > 0.0);
+        let mut offscreen_guard = if needs_offscreen {
+            self.begin_object_alpha_surface()?
+        } else {
+            None
+        };
+        let (effective_alpha, draw_mask) = if offscreen_guard.is_some() {
+            (255u8, None)
+        } else {
+            (alpha, mask.as_ref())
+        };
+
+        let draw_result: Result<()> = (|| {
+            let target = match offscreen_guard.as_mut() {
+                Some((surface, _)) => surface,
+                None => &mut *pixmap,
             };
-            if let Some(stroke) = stroke {
-                let sk = self.stroke_for(&t.common, sources)?;
+            if let Some(fill) = fill_color {
+                let font_size = t.font_size;
+                self.with_paint_for_color(
+                    &fill,
+                    effective_alpha,
+                    ColorPaintContext {
+                        common: &t.common,
+                        path: Some(&path),
+                        transform,
+                        fill_rule: Some(SkFillRule::Winding),
+                        stroke_pad: 0.0,
+                    },
+                    |paint| {
+                        target.fill_path(&path, paint, SkFillRule::Winding, transform, draw_mask);
+                        // Optional stem-darkening (opt-in, non-standard): outline the
+                        // filled glyphs with a hairline of the same ink so thin CJK
+                        // strokes can match heavier system rasterizers. The OFD
+                        // `@Weight` is a font-selection hint, not a synthetic-bold
+                        // instruction, so it is NOT emboldened here.
+                        if stem_darkening > 0.0 {
+                            let width = font_size * stem_darkening;
+                            if width > 0.0 {
+                                let sk = Stroke {
+                                    width,
+                                    line_join: SkLineJoin::Round,
+                                    ..Default::default()
+                                };
+                                target.stroke_path(&path, paint, &sk, transform, draw_mask);
+                            }
+                        }
+                    },
+                )?;
+            }
+            if let Some(stroke) = stroke_color {
+                let sk = self.stroke_for(&t.common, sources, transform)?;
+                let stroke_pad = stroke_bounds_pad(&sk);
                 self.with_paint_for_color(
                     &stroke,
-                    alpha,
+                    effective_alpha,
                     ColorPaintContext {
                         common: &t.common,
                         path: Some(&path),
                         transform,
                         fill_rule: None,
+                        stroke_pad,
                     },
                     |paint| {
-                        pixmap.stroke_path(&path, paint, &sk, transform, mask.as_ref());
+                        target.stroke_path(&path, paint, &sk, transform, draw_mask);
                     },
                 )?;
             }
+            Ok(())
+        })();
+
+        if let Some((offscreen, surface_pixels)) = offscreen_guard {
+            if draw_result.is_ok() {
+                self.finish_object_alpha_surface(
+                    pixmap,
+                    offscreen,
+                    surface_pixels,
+                    alpha,
+                    mask.as_ref(),
+                );
+            } else {
+                self.composite_surface_pixels -= surface_pixels;
+            }
         }
-        Ok(())
+        draw_result
     }
 
     fn paint_path(
@@ -1277,6 +1480,10 @@ impl<'s, 'a> RenderCtx<'s, 'a> {
         p: &PathObject,
         inherited_dps: &[u64],
     ) -> Result<()> {
+        let alpha = p.common.alpha;
+        if alpha == 0 {
+            return Ok(());
+        }
         self.budget.charge_path_commands(
             p.commands.len() as u64,
             self.session.limits.max_rendered_path_commands,
@@ -1290,14 +1497,13 @@ impl<'s, 'a> RenderCtx<'s, 'a> {
         let transform = self.object_transform(&p.common);
         let mask = self.object_mask(&p.common, inherited_dps)?;
         let sources = DrawParamSources::object(p.common.draw_param, inherited_dps);
-        let alpha = p.common.alpha;
 
-        if p.fill {
+        let fill_color = if p.fill {
             // Resolve the fill color: explicit → draw param → black, but only
             // default to black when the path is fill-only. A `Fill="true"` path
             // with no color that is also stroked is an outline mark (e.g. the
             // ⊗ on invoices); black-filling it would hide the strokes.
-            let color = match p.fill_color.clone() {
+            match p.fill_color.clone() {
                 Some(color) => Some(color),
                 None => self.dp_fill(sources)?,
             }
@@ -1305,50 +1511,93 @@ impl<'s, 'a> RenderCtx<'s, 'a> {
                 None
             } else {
                 Some(Color::BLACK.into())
-            });
-            if let Some(fill) = color {
+            })
+        } else {
+            None
+        };
+        let stroke_color = if p.stroke {
+            Some(match p.stroke_color.clone() {
+                Some(color) => color,
+                None => self
+                    .dp_stroke(sources)?
+                    .unwrap_or_else(|| Color::BLACK.into()),
+            })
+        } else {
+            None
+        };
+
+        let needs_offscreen = alpha < 255 && fill_color.is_some() && stroke_color.is_some();
+        let mut offscreen_guard = if needs_offscreen {
+            self.begin_object_alpha_surface()?
+        } else {
+            None
+        };
+        let (effective_alpha, draw_mask) = if offscreen_guard.is_some() {
+            (255u8, None)
+        } else {
+            (alpha, mask.as_ref())
+        };
+
+        let draw_result: Result<()> = (|| {
+            let target = match offscreen_guard.as_mut() {
+                Some((surface, _)) => surface,
+                None => &mut *pixmap,
+            };
+            if let Some(fill) = fill_color {
                 let rule = match p.fill_rule {
                     FillRule::NonZero => SkFillRule::Winding,
                     FillRule::EvenOdd => SkFillRule::EvenOdd,
                 };
                 self.with_paint_for_color(
                     &fill,
-                    alpha,
+                    effective_alpha,
                     ColorPaintContext {
                         common: &p.common,
                         path: Some(&path),
                         transform,
                         fill_rule: Some(rule),
+                        stroke_pad: 0.0,
                     },
                     |paint| {
-                        pixmap.fill_path(&path, paint, rule, transform, mask.as_ref());
+                        target.fill_path(&path, paint, rule, transform, draw_mask);
                     },
                 )?;
             }
+            if let Some(stroke) = stroke_color {
+                let sk = self.stroke_for(&p.common, sources, transform)?;
+                let stroke_pad = stroke_bounds_pad(&sk);
+                self.with_paint_for_color(
+                    &stroke,
+                    effective_alpha,
+                    ColorPaintContext {
+                        common: &p.common,
+                        path: Some(&path),
+                        transform,
+                        fill_rule: None,
+                        stroke_pad,
+                    },
+                    |paint| {
+                        target.stroke_path(&path, paint, &sk, transform, draw_mask);
+                    },
+                )?;
+            }
+            Ok(())
+        })();
+
+        if let Some((offscreen, surface_pixels)) = offscreen_guard {
+            if draw_result.is_ok() {
+                self.finish_object_alpha_surface(
+                    pixmap,
+                    offscreen,
+                    surface_pixels,
+                    alpha,
+                    mask.as_ref(),
+                );
+            } else {
+                self.composite_surface_pixels -= surface_pixels;
+            }
         }
-        if p.stroke {
-            let stroke = match p.stroke_color.clone() {
-                Some(color) => color,
-                None => self
-                    .dp_stroke(sources)?
-                    .unwrap_or_else(|| Color::BLACK.into()),
-            };
-            let sk = self.stroke_for(&p.common, sources)?;
-            self.with_paint_for_color(
-                &stroke,
-                alpha,
-                ColorPaintContext {
-                    common: &p.common,
-                    path: Some(&path),
-                    transform,
-                    fill_rule: None,
-                },
-                |paint| {
-                    pixmap.stroke_path(&path, paint, &sk, transform, mask.as_ref());
-                },
-            )?;
-        }
-        Ok(())
+        draw_result
     }
 
     fn paint_image(
@@ -1357,6 +1606,9 @@ impl<'s, 'a> RenderCtx<'s, 'a> {
         im: &ImageObject,
         inherited_dps: &[u64],
     ) -> Result<()> {
+        if im.common.alpha == 0 {
+            return Ok(());
+        }
         // Image content is a unit square mapped onto the boundary (or by CTM).
         // Source pixels → object mm: scale by boundary size / image size.
         let obj = self.object_transform(&im.common);
@@ -1429,11 +1681,6 @@ impl<'s, 'a> RenderCtx<'s, 'a> {
             Transform::from_scale(1.0 / iw, 1.0 / ih)
         };
         let transform = obj.pre_concat(to_obj);
-        let paint = PixmapPaint {
-            opacity: im.common.alpha as f32 / 255.0,
-            quality: tiny_skia::FilterQuality::Bilinear,
-            ..Default::default()
-        };
 
         // tiny-skia's draw_pixmap does not reliably downscale very large source
         // images (a full-page background can be ~3500px wide while its device
@@ -1468,35 +1715,74 @@ impl<'s, 'a> RenderCtx<'s, 'a> {
         }
         ensure_image_size(tw, th, &self.session.limits)?;
 
-        if tw < rgba.width() || th < rgba.height() {
-            let small =
-                image::imageops::resize(&*rgba, tw, th, image::imageops::FilterType::Triangle);
-            let small_mask = image_mask.as_ref().map(|mask| {
-                image::imageops::resize(&**mask, tw, th, image::imageops::FilterType::Triangle)
-            });
-            let Some(src) = rgba_to_pixmap_masked(&small, small_mask.as_ref()) else {
-                return Err(OfdError::ResourceLimit(
-                    "could not allocate resized image surface".into(),
-                ));
-            };
-            // Resized source → device: undo the source-pixel scaling baked above.
-            let adj = transform.pre_concat(Transform::from_scale(iw / tw as f32, ih / th as f32));
-            pixmap.draw_pixmap(0, 0, src.as_ref(), &paint, adj, object_mask.as_ref());
-        } else if let Some(src) = rgba_to_pixmap_masked(&rgba, image_mask.as_deref()) {
-            pixmap.draw_pixmap(0, 0, src.as_ref(), &paint, transform, object_mask.as_ref());
+        let has_border = im.border.as_ref().is_some_and(|b| b.line_width > 0.0);
+        let mut offscreen_guard = if im.common.alpha < 255 && has_border {
+            self.begin_object_alpha_surface()?
         } else {
-            return Err(OfdError::ResourceLimit(
-                "could not allocate image surface".into(),
-            ));
+            None
+        };
+        let (effective_alpha, draw_mask) = if offscreen_guard.is_some() {
+            (255u8, None)
+        } else {
+            (im.common.alpha, object_mask.as_ref())
+        };
+        let paint = PixmapPaint {
+            opacity: effective_alpha as f32 / 255.0,
+            quality: tiny_skia::FilterQuality::Bilinear,
+            ..Default::default()
+        };
+
+        let draw_result: Result<()> = (|| {
+            let target = match offscreen_guard.as_mut() {
+                Some((surface, _)) => surface,
+                None => &mut *pixmap,
+            };
+            if tw < rgba.width() || th < rgba.height() {
+                let small =
+                    image::imageops::resize(&*rgba, tw, th, image::imageops::FilterType::Triangle);
+                let small_mask = image_mask.as_ref().map(|mask| {
+                    image::imageops::resize(&**mask, tw, th, image::imageops::FilterType::Triangle)
+                });
+                let Some(src) = rgba_to_pixmap_masked(&small, small_mask.as_ref()) else {
+                    return Err(OfdError::ResourceLimit(
+                        "could not allocate resized image surface".into(),
+                    ));
+                };
+                // Resized source → device: undo the source-pixel scaling baked above.
+                let adj =
+                    transform.pre_concat(Transform::from_scale(iw / tw as f32, ih / th as f32));
+                target.draw_pixmap(0, 0, src.as_ref(), &paint, adj, draw_mask);
+            } else if let Some(src) = rgba_to_pixmap_masked(&rgba, image_mask.as_deref()) {
+                target.draw_pixmap(0, 0, src.as_ref(), &paint, transform, draw_mask);
+            } else {
+                return Err(OfdError::ResourceLimit(
+                    "could not allocate image surface".into(),
+                ));
+            }
+            self.paint_image_border(target, im, effective_alpha, draw_mask)
+        })();
+
+        if let Some((offscreen, surface_pixels)) = offscreen_guard {
+            if draw_result.is_ok() {
+                self.finish_object_alpha_surface(
+                    pixmap,
+                    offscreen,
+                    surface_pixels,
+                    im.common.alpha,
+                    object_mask.as_ref(),
+                );
+            } else {
+                self.composite_surface_pixels -= surface_pixels;
+            }
         }
-        self.paint_image_border(pixmap, im, object_mask.as_ref())?;
-        Ok(())
+        draw_result
     }
 
     fn paint_image_border(
         &mut self,
         pixmap: &mut Pixmap,
         image: &ImageObject,
+        alpha: u8,
         mask: Option<&Mask>,
     ) -> Result<()> {
         let Some(border) = &image.border else {
@@ -1518,10 +1804,36 @@ impl<'s, 'a> RenderCtx<'s, 'a> {
                 image.common.id
             ));
         }
-        let (width, height) = if image.common.ctm == Matrix::IDENTITY {
-            (image.common.boundary.w, image.common.boundary.h)
+        // GB/T 33190 §10 Table 43: Border dimensions (`LineWidth`, corner radii,
+        // `DashPattern`) are in mm, while an image's CTM maps the [0,1]×[0,1]
+        // unit square into mm space. Factor the CTM's axis lengths into the
+        // border rectangle size and keep only the unit-scale rotation/flip/
+        // translation in `transform`, so `LineWidth` and corner radii are never
+        // distorted by the image CTM scale.
+        let (width, height, transform) = if image.common.ctm == Matrix::IDENTITY {
+            (
+                image.common.boundary.w,
+                image.common.boundary.h,
+                self.placement_transform(image.common.boundary),
+            )
         } else {
-            (1.0, 1.0)
+            let ctm = image.common.ctm;
+            let sx = ctm.a.hypot(ctm.b);
+            let sy = ctm.c.hypot(ctm.d);
+            if !sx.is_finite() || !sy.is_finite() || sx <= f32::EPSILON || sy <= f32::EPSILON {
+                return self.skip_or_error(format!(
+                    "image object {} has degenerate Border CTM",
+                    image.common.id
+                ));
+            }
+            let unit_basis =
+                Matrix::new(ctm.a / sx, ctm.b / sx, ctm.c / sy, ctm.d / sy, ctm.e, ctm.f);
+            (
+                sx,
+                sy,
+                self.placement_transform(image.common.boundary)
+                    .pre_concat(matrix_transform(unit_basis)),
+            )
         };
         let Some(path) = rounded_rect_path(
             width,
@@ -1537,15 +1849,15 @@ impl<'s, 'a> RenderCtx<'s, 'a> {
         self.budget
             .charge_path_commands(10, self.session.limits.max_rendered_path_commands)?;
         let dash = if let Some(pattern) = &border.dash_pattern {
-            match StrokeDash::new(pattern.clone(), border.dash_offset) {
-                Some(dash) => Some(dash),
-                None if self.session.strict => {
+            match build_stroke_dash(pattern, border.dash_offset) {
+                Ok(dash) => dash,
+                Err(()) if self.session.strict => {
                     return Err(OfdError::Render(format!(
                         "image object {} has an invalid Border DashPattern",
                         image.common.id
                     )));
                 }
-                None => None,
+                Err(()) => None,
             }
         } else {
             None
@@ -1557,16 +1869,17 @@ impl<'s, 'a> RenderCtx<'s, 'a> {
             miter_limit: 4.234,
             dash,
         };
+        let stroke_pad = stroke_bounds_pad(&stroke);
         let color = border.color.clone().unwrap_or_else(|| Color::BLACK.into());
-        let transform = self.object_transform(&image.common);
         self.with_paint_for_color(
             &color,
-            image.common.alpha,
+            alpha,
             ColorPaintContext {
                 common: &image.common,
                 path: Some(&path),
                 transform,
                 fill_rule: None,
+                stroke_pad,
             },
             |paint| {
                 pixmap.stroke_path(&path, paint, &stroke, transform, mask);
@@ -1703,6 +2016,7 @@ impl<'s, 'a> RenderCtx<'s, 'a> {
             transparent_background: true,
             text_stem_darkening: self.session.stem_darkening,
             strict: self.session.strict,
+            for_print: self.session.for_print,
             limits,
         };
         let mut child = RenderSession::new(doc, opts);
@@ -1730,9 +2044,13 @@ impl<'s, 'a> RenderCtx<'s, 'a> {
             }
             OfdColor::Axial(g) => {
                 let alpha = multiply_alpha(alpha, g.alpha);
-                if let Some((pm, shader_transform)) =
-                    self.axial_gradient_pixmap(g, alpha, context.path, context.transform)?
-                {
+                if let Some((pm, shader_transform)) = self.axial_gradient_pixmap(
+                    g,
+                    alpha,
+                    context.path,
+                    context.transform,
+                    context.stroke_pad,
+                )? {
                     let shader = SkPattern::new(
                         pm.as_ref(),
                         SpreadMode::Pad,
@@ -1749,9 +2067,13 @@ impl<'s, 'a> RenderCtx<'s, 'a> {
             }
             OfdColor::Radial(g) => {
                 let alpha = multiply_alpha(alpha, g.alpha);
-                if let Some((pm, shader_transform)) =
-                    self.radial_gradient_pixmap(g, alpha, context.path, context.transform)?
-                {
+                if let Some((pm, shader_transform)) = self.radial_gradient_pixmap(
+                    g,
+                    alpha,
+                    context.path,
+                    context.transform,
+                    context.stroke_pad,
+                )? {
                     let shader = SkPattern::new(
                         pm.as_ref(),
                         SpreadMode::Pad,
@@ -1791,6 +2113,7 @@ impl<'s, 'a> RenderCtx<'s, 'a> {
                     alpha,
                     context.path,
                     context.fill_rule,
+                    context.stroke_pad,
                     0,
                 )? {
                     let shader = SkPattern::new(
@@ -1815,6 +2138,7 @@ impl<'s, 'a> RenderCtx<'s, 'a> {
                     alpha,
                     context.path,
                     context.fill_rule,
+                    context.stroke_pad,
                     g.vertices_per_row,
                 )? {
                     let shader = SkPattern::new(
@@ -1895,6 +2219,7 @@ impl<'s, 'a> RenderCtx<'s, 'a> {
         alpha: u8,
         path: Option<&SkPath>,
         transform: Transform,
+        stroke_pad: f32,
     ) -> Result<Option<(Pixmap, Transform)>> {
         let Some(path) = path else {
             return Ok(None);
@@ -1917,7 +2242,7 @@ impl<'s, 'a> RenderCtx<'s, 'a> {
             .filter(|value| value.is_finite() && *value > 0.0)
             .unwrap_or(axis_length);
         let stops = self.resolved_gradient_stops(&gradient.segments);
-        self.raster_gradient(path, transform, |x, y| {
+        self.raster_gradient(path, transform, stroke_pad, |x, y| {
             let projected =
                 ((x - gradient.start.x) * dx + (y - gradient.start.y) * dy) / axis_length;
             let raw = projected / axis_length;
@@ -1937,6 +2262,7 @@ impl<'s, 'a> RenderCtx<'s, 'a> {
         alpha: u8,
         path: Option<&SkPath>,
         transform: Transform,
+        stroke_pad: f32,
     ) -> Result<Option<(Pixmap, Transform)>> {
         let Some(path) = path else {
             return Ok(None);
@@ -1972,7 +2298,7 @@ impl<'s, 'a> RenderCtx<'s, 'a> {
             .filter(|value| value.is_finite() && *value > 0.0)
             .unwrap_or(center_distance);
         let stops = self.resolved_gradient_stops(&gradient.segments);
-        self.raster_gradient(path, transform, |x, y| {
+        self.raster_gradient(path, transform, stroke_pad, |x, y| {
             let point = ellipse_space(x, y, gradient.angle, minor_ratio);
             let raw = solve_radial_parameter(
                 point,
@@ -1980,6 +2306,7 @@ impl<'s, 'a> RenderCtx<'s, 'a> {
                 end,
                 gradient.start_radius,
                 gradient.end_radius,
+                gradient.extend,
             )?;
             let phase = if gradient.map_type == GradientMapType::Direct
                 || !unit.is_finite()
@@ -1999,21 +2326,27 @@ impl<'s, 'a> RenderCtx<'s, 'a> {
         &mut self,
         path: &SkPath,
         transform: Transform,
+        stroke_pad: f32,
         mut sample: impl FnMut(f32, f32) -> Option<Color>,
     ) -> Result<Option<(Pixmap, Transform)>> {
-        let bounds = path.bounds();
+        let raw_bounds = path.bounds();
+        let pad = stroke_pad.max(0.0);
+        let bounds_left = raw_bounds.left() - pad;
+        let bounds_top = raw_bounds.top() - pad;
+        let bounds_width = raw_bounds.width() + 2.0 * pad;
+        let bounds_height = raw_bounds.height() + 2.0 * pad;
         let scale = transform_max_scale(transform);
         if !scale.is_finite()
             || scale <= 0.0
-            || !bounds.width().is_finite()
-            || !bounds.height().is_finite()
-            || bounds.width() <= 0.0
-            || bounds.height() <= 0.0
+            || !bounds_width.is_finite()
+            || !bounds_height.is_finite()
+            || bounds_width <= 0.0
+            || bounds_height <= 0.0
         {
             return self.missing_or_invalid("gradient has invalid raster bounds".into());
         }
-        let width = checked_surface_dimension(bounds.width(), scale, "gradient width")?;
-        let height = checked_surface_dimension(bounds.height(), scale, "gradient height")?;
+        let width = checked_surface_dimension(bounds_width, scale, "gradient width")?;
+        let height = checked_surface_dimension(bounds_height, scale, "gradient height")?;
         ensure_image_size(width, height, &self.session.limits)?;
         let pixels = u64::from(width) * u64::from(height);
         self.budget
@@ -2023,16 +2356,16 @@ impl<'s, 'a> RenderCtx<'s, 'a> {
         let pixels = pixmap.pixels_mut();
         for y in 0..height {
             for x in 0..width {
-                let object_x = bounds.left() + (x as f32 + 0.5) / scale;
-                let object_y = bounds.top() + (y as f32 + 0.5) / scale;
+                let object_x = bounds_left + (x as f32 + 0.5) / scale;
+                let object_y = bounds_top + (y as f32 + 0.5) / scale;
                 if let Some(color) = sample(object_x, object_y) {
                     let index = (y * width + x) as usize;
                     pixels[index] = premul_pixel(color);
                 }
             }
         }
-        let shader_transform = Transform::from_translate(bounds.left(), bounds.top())
-            .pre_scale(1.0 / scale, 1.0 / scale);
+        let shader_transform =
+            Transform::from_translate(bounds_left, bounds_top).pre_scale(1.0 / scale, 1.0 / scale);
         Ok(Some((pixmap, shader_transform)))
     }
 
@@ -2050,9 +2383,26 @@ impl<'s, 'a> RenderCtx<'s, 'a> {
             }
             return Ok(None);
         }
+        if !p.width.is_finite()
+            || !p.height.is_finite()
+            || p.width <= 0.0
+            || p.height <= 0.0
+            || !p.x_step.is_finite()
+            || !p.y_step.is_finite()
+            || p.x_step <= 0.0
+            || p.y_step <= 0.0
+        {
+            return Ok(None);
+        }
         let scale = self.frame.dpi / crate::geom::MM_PER_INCH;
         let tw = (p.x_step * scale).ceil().clamp(1.0, 4096.0) as u32;
         let th = (p.y_step * scale).ceil().clamp(1.0, 4096.0) as u32;
+        // Exact mm-to-tile-pixel scale so tiling repeats at exact XStep/YStep
+        // without drift from `.ceil()` quantization (GB/T 33190 §8.3.3).
+        let cell_sx = tw as f32 / p.x_step;
+        let cell_sy = th as f32 / p.y_step;
+        let inv_sx = p.x_step / tw as f32;
+        let inv_sy = p.y_step / th as f32;
         let tile_pixels = u64::from(tw) * u64::from(th);
         let reflected_factor = match p.reflect {
             PatternReflect::Normal => 0,
@@ -2087,7 +2437,7 @@ impl<'s, 'a> RenderCtx<'s, 'a> {
                 doc: self.doc,
                 session: &mut *self.session,
                 frame: RenderFrame {
-                    base: Transform::from_scale(scale, scale),
+                    base: Transform::from_scale(cell_sx, cell_sy),
                     origin: (0.0, 0.0),
                     size: (tw, th),
                     dpi: self.frame.dpi,
@@ -2103,10 +2453,33 @@ impl<'s, 'a> RenderCtx<'s, 'a> {
             }
         }
 
-        let pat_transform = match p.relative_to {
-            PatternRelativeTo::Object => {
-                matrix_transform(p.ctm).pre_scale(1.0 / scale, 1.0 / scale)
+        // GB/T 33190 §8.3.3 Table 28: clip CellContent to (0, 0, Width, Height)
+        // so content overflowing the cell box never bleeds into XStep/YStep gaps.
+        if p.width < p.x_step || p.height < p.y_step {
+            let cw = (p.width * cell_sx).min(tw as f32);
+            let ch = (p.height * cell_sy).min(th as f32);
+            if let Some(cell_rect) = tiny_skia::Rect::from_xywh(0.0, 0.0, cw, ch) {
+                let mut pb = PathBuilder::new();
+                pb.push_rect(cell_rect);
+                if let Some(cell_path) = pb.finish() {
+                    self.budget
+                        .charge_mask_pixels(tile_pixels, self.session.limits.max_mask_pixels)?;
+                    let mut cell_mask = Mask::new(tw, th).ok_or_else(|| {
+                        OfdError::ResourceLimit("could not allocate pattern cell mask".into())
+                    })?;
+                    cell_mask.fill_path(
+                        &cell_path,
+                        SkFillRule::Winding,
+                        true,
+                        Transform::identity(),
+                    );
+                    apply_alpha_mask(&mut tile, &cell_mask);
+                }
             }
+        }
+
+        let pat_transform = match p.relative_to {
+            PatternRelativeTo::Object => matrix_transform(p.ctm).pre_scale(inv_sx, inv_sy),
             PatternRelativeTo::Page => {
                 let object = self.object_transform(common);
                 let page = self
@@ -2118,13 +2491,14 @@ impl<'s, 'a> RenderCtx<'s, 'a> {
                     .unwrap_or_else(Transform::identity)
                     .pre_concat(page)
                     .pre_concat(matrix_transform(p.ctm))
-                    .pre_scale(1.0 / scale, 1.0 / scale)
+                    .pre_scale(inv_sx, inv_sy)
             }
         };
         let tile = reflected_pattern_tile(tile, p.reflect)?;
         Ok(Some((tile, pat_transform)))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn gouraud_pixmap(
         &mut self,
         points: &[GouraudPoint],
@@ -2132,15 +2506,21 @@ impl<'s, 'a> RenderCtx<'s, 'a> {
         alpha: u8,
         path: Option<&SkPath>,
         rule: Option<SkFillRule>,
+        stroke_pad: f32,
         vertices_per_row: usize,
     ) -> Result<Option<(Pixmap, Transform)>> {
         let Some(path) = path else {
             return Ok(None);
         };
-        let bounds = path.bounds();
+        let raw_bounds = path.bounds();
+        let pad = stroke_pad.max(0.0);
+        let bounds_left = raw_bounds.left() - pad;
+        let bounds_top = raw_bounds.top() - pad;
+        let bounds_width = raw_bounds.width() + 2.0 * pad;
+        let bounds_height = raw_bounds.height() + 2.0 * pad;
         let scale = self.frame.dpi / crate::geom::MM_PER_INCH;
-        let w = ((bounds.width() * scale).ceil() as u32).clamp(1, 4096);
-        let h = ((bounds.height() * scale).ceil() as u32).clamp(1, 4096);
+        let w = ((bounds_width * scale).ceil() as u32).clamp(1, 4096);
+        let h = ((bounds_height * scale).ceil() as u32).clamp(1, 4096);
         ensure_image_size(w, h, &self.session.limits)?;
         let pixels = u64::from(w) * u64::from(h);
         let triangles = gouraud_triangle_count(points, vertices_per_row)?;
@@ -2175,7 +2555,7 @@ impl<'s, 'a> RenderCtx<'s, 'a> {
                 vertices_per_row,
                 background: bg,
                 alpha,
-                origin: (bounds.left(), bounds.top()),
+                origin: (bounds_left, bounds_top),
                 scale,
             },
             |b| self.resolve_basic(b),
@@ -2186,16 +2566,21 @@ impl<'s, 'a> RenderCtx<'s, 'a> {
             let mut m = Mask::new(w, h)
                 .ok_or_else(|| OfdError::ResourceLimit("could not allocate Gouraud mask".into()))?;
             let local =
-                Transform::from_scale(scale, scale).pre_translate(-bounds.left(), -bounds.top());
+                Transform::from_scale(scale, scale).pre_translate(-bounds_left, -bounds_top);
             m.fill_path(path, rule, true, local);
             apply_alpha_mask(&mut pm, &m);
         }
-        let shader_transform = Transform::from_translate(bounds.left(), bounds.top())
-            .pre_scale(1.0 / scale, 1.0 / scale);
+        let shader_transform =
+            Transform::from_translate(bounds_left, bounds_top).pre_scale(1.0 / scale, 1.0 / scale);
         Ok(Some((pm, shader_transform)))
     }
 
-    fn stroke_for(&self, common: &GraphicCommon, sources: DrawParamSources<'_>) -> Result<Stroke> {
+    fn stroke_for(
+        &self,
+        common: &GraphicCommon,
+        sources: DrawParamSources<'_>,
+        transform: Transform,
+    ) -> Result<Stroke> {
         let cap = match match common.cap {
             Some(cap) => cap,
             None => self
@@ -2230,20 +2615,29 @@ impl<'s, 'a> RenderCtx<'s, 'a> {
             Some(value) => value,
             None => self.dp_resolve(sources, |d| d.dash_offset)?.unwrap_or(0.0),
         };
-        let width = match common.line_width {
+        let raw_width = match common.line_width {
             Some(value) => value,
             None => self.dp_line_width(sources)?.unwrap_or(0.353),
         }
         .max(0.0);
+        // GB/T 33190 §8.2.1 Table 21: LineWidth == 0 renders as 1 device pixel
+        // regardless of CTM/DPI scaling.
+        let width = if raw_width == 0.0 {
+            let scale = transform_max_scale(transform);
+            if scale.is_finite() && scale > f32::EPSILON {
+                1.0 / scale
+            } else {
+                0.01
+            }
+        } else {
+            raw_width.max(0.01)
+        };
         Ok(Stroke {
-            // tiny-skia does not implement OFD's device-pixel special case for
-            // zero-width lines. Use a hairline-sized positive width here; output
-            // pixel minimum handling remains a separate conformance item.
-            width: width.max(0.01),
+            width,
             miter_limit,
             line_cap: cap,
             line_join: join,
-            dash: dash_pattern.and_then(|d| StrokeDash::new(d, dash_offset)),
+            dash: dash_pattern.and_then(|d| build_stroke_dash(&d, dash_offset).ok().flatten()),
         })
     }
 
@@ -2456,12 +2850,46 @@ fn ellipse_space(x: f32, y: f32, angle: f32, minor_ratio: f32) -> (f32, f32) {
     (cos * x + sin * y, (-sin * x + cos * y) / minor_ratio)
 }
 
+/// Convert an OFD `DashPattern` array into a tiny-skia [`StrokeDash`].
+///
+/// Per GB/T 33190 §8.2.4:
+/// - An empty array produces a solid line (`Ok(None)`).
+/// - An odd-length array repeats itself once (`[a]` → `[a, a]`, `[a, b, c]` → `[a, b, c, a, b, c]`).
+/// - Returns `Err(())` when a non-empty array is invalid (negative, non-finite, or all-zero).
+fn build_stroke_dash(pattern: &[f32], offset: f32) -> std::result::Result<Option<StrokeDash>, ()> {
+    if pattern.is_empty() {
+        return Ok(None);
+    }
+    let expanded = if pattern.len() % 2 == 1 {
+        let mut doubled = Vec::with_capacity(pattern.len() * 2);
+        doubled.extend_from_slice(pattern);
+        doubled.extend_from_slice(pattern);
+        doubled
+    } else {
+        pattern.to_vec()
+    };
+    StrokeDash::new(expanded, offset).map(Some).ok_or(())
+}
+
+fn stroke_bounds_pad(stroke: &Stroke) -> f32 {
+    if !stroke.width.is_finite() || stroke.width <= 0.0 {
+        return 0.0;
+    }
+    let miter = if stroke.miter_limit.is_finite() {
+        stroke.miter_limit.max(1.0)
+    } else {
+        1.0
+    };
+    (stroke.width * miter * 0.5).max(stroke.width)
+}
+
 fn solve_radial_parameter(
     point: (f32, f32),
     start: (f32, f32),
     end: (f32, f32),
     start_radius: f32,
     end_radius: f32,
+    extend: u8,
 ) -> Option<f32> {
     let qx = point.0 - start.0;
     let qy = point.1 - start.1;
@@ -2486,7 +2914,11 @@ fn solve_radial_parameter(
         roots = [Some((-b - root) / (2.0 * a)), Some((-b + root) / (2.0 * a))];
     }
 
-    let mut best: Option<(f32, f32)> = None;
+    // Per GB/T 33190 §8.3.4.3 (Figure 36), hollow ellipses are painted from
+    // Start (t=0) to End (t=1), so larger valid `t` always paints on top of
+    // smaller `t`. Reject roots forbidden by `Extend` (bit 0 = t<0, bit 1 = t>1)
+    // before picking the largest valid root.
+    let mut best: Option<f32> = None;
     for parameter in roots
         .into_iter()
         .flatten()
@@ -2495,18 +2927,21 @@ fn solve_radial_parameter(
         if start_radius + parameter * dr < -1.0e-4 {
             continue;
         }
-        let distance = if parameter < 0.0 {
-            -parameter
+        let allowed = if parameter < 0.0 {
+            (extend & 1) != 0
         } else if parameter > 1.0 {
-            parameter - 1.0
+            (extend & 2) != 0
         } else {
-            0.0
+            true
         };
-        if best.is_none_or(|(best_distance, _)| distance < best_distance) {
-            best = Some((distance, parameter));
+        if !allowed {
+            continue;
+        }
+        if best.is_none_or(|current| parameter > current) {
+            best = Some(parameter);
         }
     }
-    best.map(|(_, parameter)| parameter)
+    best
 }
 
 fn transform_max_scale(transform: Transform) -> f32 {
@@ -4418,7 +4853,11 @@ mod tests {
             ..Default::default()
         };
         let stroke = ctx
-            .stroke_for(&common, DrawParamSources::object(common.draw_param, &[]))
+            .stroke_for(
+                &common,
+                DrawParamSources::object(common.draw_param, &[]),
+                Transform::identity(),
+            )
             .unwrap();
         assert_eq!(stroke.width, 1.25);
         assert_eq!(stroke.line_cap, SkLineCap::Square);
@@ -6474,5 +6913,497 @@ mod tests {
             decode_jbig2(&data, &limits, None),
             Err(OfdError::ResourceLimit(_))
         ));
+    }
+
+    #[test]
+    fn application_box_clips_page_and_disjoint_application_box_renders_blank() {
+        let full_black = GraphicObject::Path(rect_path(
+            GraphicCommon {
+                id: 1,
+                boundary: Rect::new(0.0, 0.0, 20.0, 20.0),
+                ..Default::default()
+            },
+            Some(Color::BLACK.into()),
+        ));
+
+        // ApplicationBox covers only the left half [0..10, 0..20].
+        let mut doc = doc_with_objects(vec![full_black.clone()], Resources::default());
+        doc.page_area = PageArea {
+            physical_box: Some(Rect::new(0.0, 0.0, 20.0, 20.0)),
+            application_box: Some(Rect::new(0.0, 0.0, 10.0, 20.0)),
+            ..Default::default()
+        };
+        let bmp = render_page(&doc, 0, 96.0).unwrap();
+        let left_px = pixel(&bmp, bmp.width / 4, bmp.height / 2);
+        let right_px = pixel(&bmp, (bmp.width * 3) / 4, bmp.height / 2);
+        assert_eq!(left_px, [0, 0, 0, 255], "inside ApplicationBox paints");
+        assert_eq!(
+            right_px,
+            [255, 255, 255, 255],
+            "outside ApplicationBox is clipped"
+        );
+
+        // Disjoint ApplicationBox yields a completely blank page (§7.5 Table 7).
+        doc.page_area.application_box = Some(Rect::new(30.0, 0.0, 10.0, 10.0));
+        let blank = render_page(&doc, 0, 96.0).unwrap();
+        assert!(blank
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|px| *px == [255, 255, 255, 255]));
+    }
+
+    #[test]
+    fn image_border_with_scaling_ctm_keeps_mm_line_width_and_corner_radii() {
+        let mut img = image::RgbaImage::new(2, 2);
+        for px in img.pixels_mut() {
+            *px = image::Rgba([255, 255, 255, 255]);
+        }
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let mut res = Resources::default();
+        res.images.push(MultiMedia {
+            id: 1,
+            kind: MediaKind::Image,
+            format: ImageFormat::Png,
+            data: png,
+        });
+        // Image scaled by CTM = (20, 0, 0, 20, 0, 0) mm with a 0.5mm red border.
+        let image_obj = GraphicObject::Image(ImageObject {
+            common: GraphicCommon {
+                id: 2,
+                boundary: Rect::new(0.0, 0.0, 20.0, 20.0),
+                ctm: Matrix::new(20.0, 0.0, 0.0, 20.0, 0.0, 0.0),
+                ..Default::default()
+            },
+            resource_id: 1,
+            substitution: None,
+            image_mask: None,
+            border: Some(ImageBorder {
+                line_width: 0.5,
+                horizontal_corner_radius: 1.0,
+                vertical_corner_radius: 1.0,
+                dash_offset: 0.0,
+                dash_pattern: None,
+                color: Some(Color::rgb(220, 0, 0).into()),
+            }),
+        });
+        let mut doc = doc_with_objects(vec![image_obj], res);
+        doc.page_area.physical_box = Some(Rect::new(0.0, 0.0, 20.0, 20.0));
+        let bmp = render_page(&doc, 0, 96.0).unwrap();
+        // Center of the 20x20mm image MUST remain white — if CTM had scaled the
+        // 0.5mm border by 20x (to 10mm), the center would be flooded red.
+        let center = pixel(&bmp, bmp.width / 2, bmp.height / 2);
+        assert_eq!(center, [255, 255, 255, 255]);
+        // Top-edge midpoint should be red from the 0.5mm border.
+        let edge = pixel(&bmp, bmp.width / 2, 0);
+        assert!(
+            edge[0] > 180 && edge[1] < 80,
+            "expected red border at edge, got {edge:?}"
+        );
+    }
+
+    #[test]
+    fn radial_gradient_prefers_larger_valid_root_and_honors_extend() {
+        // Spec Figure 36 geometry: Start=(40,70) r=10, End=(140,70) r=50.
+        // At (90,70) on the End circle, roots are t=0.2857 and t=1.0; larger t=1.0 wins.
+        let t = solve_radial_parameter((90.0, 70.0), (40.0, 70.0), (140.0, 70.0), 10.0, 50.0, 0)
+            .expect("point lies inside gradient domain");
+        assert!((t - 1.0).abs() < 1e-3, "expected t=1.0 on top, got {t}");
+
+        // Extend=2 (only t>1 allowed, t<0 forbidden): when roots are {-0.1, 1.5},
+        // must choose 1.5 rather than rejecting via -0.1.
+        let t_ext = solve_radial_parameter((20.0, 0.0), (0.0, 0.0), (10.0, 0.0), 5.0, 10.0, 2)
+            .expect("extended root t>1 must be selected");
+        assert!(t_ext > 1.0, "expected extended root > 1.0, got {t_ext}");
+    }
+
+    #[test]
+    fn stroked_horizontal_line_renders_axial_gradient_without_collapsing() {
+        let grad = OfdColor::Axial(AxialGradient {
+            map_type: GradientMapType::Direct,
+            map_unit: None,
+            extend: 3,
+            start: crate::geom::Point::new(0.0, 10.0),
+            end: crate::geom::Point::new(20.0, 10.0),
+            segments: vec![
+                GradientSegment {
+                    position: Some(0.0),
+                    color: BasicColor {
+                        color_space: None,
+                        components: Some(vec![255.0, 0.0, 0.0]),
+                        index: None,
+                        alpha: 255,
+                    },
+                },
+                GradientSegment {
+                    position: Some(1.0),
+                    color: BasicColor {
+                        color_space: None,
+                        components: Some(vec![0.0, 0.0, 255.0]),
+                        index: None,
+                        alpha: 255,
+                    },
+                },
+            ],
+            alpha: 255,
+        });
+        let hline = GraphicObject::Path(PathObject {
+            common: GraphicCommon {
+                id: 1,
+                boundary: Rect::new(0.0, 0.0, 20.0, 20.0),
+                line_width: Some(4.0),
+                ..Default::default()
+            },
+            stroke: true,
+            fill: false,
+            fill_rule: FillRule::NonZero,
+            fill_color: None,
+            stroke_color: Some(grad),
+            commands: vec![
+                PathCommand::MoveTo { x: 0.0, y: 10.0 },
+                PathCommand::LineTo { x: 20.0, y: 10.0 },
+            ],
+        });
+        let mut doc = doc_with_objects(vec![hline], Resources::default());
+        doc.page_area.physical_box = Some(Rect::new(0.0, 0.0, 20.0, 20.0));
+        let bmp = render_page_with(
+            &doc,
+            0,
+            96.0,
+            &RenderOptions {
+                strict: true,
+                ..Default::default()
+            },
+        )
+        .expect("horizontal stroked gradient line must succeed in strict mode");
+        let left = pixel(&bmp, 4, bmp.height / 2);
+        let right = pixel(&bmp, bmp.width - 5, bmp.height / 2);
+        assert!(
+            left[0] > 180 && left[2] < 80,
+            "expected red on left, got {left:?}"
+        );
+        assert!(
+            right[2] > 180 && right[0] < 80,
+            "expected blue on right, got {right:?}"
+        );
+    }
+
+    #[test]
+    fn zero_line_width_renders_as_one_device_pixel_regardless_of_ctm() {
+        let path = GraphicObject::Path(PathObject {
+            common: GraphicCommon {
+                id: 1,
+                boundary: Rect::new(0.0, 0.0, 20.0, 20.0),
+                ctm: Matrix::new(0.1, 0.0, 0.0, 0.1, 0.0, 0.0),
+                line_width: Some(0.0),
+                ..Default::default()
+            },
+            stroke: true,
+            fill: false,
+            fill_rule: FillRule::NonZero,
+            fill_color: None,
+            stroke_color: Some(Color::BLACK.into()),
+            commands: vec![
+                PathCommand::MoveTo { x: 20.0, y: 100.0 },
+                PathCommand::LineTo { x: 180.0, y: 100.0 },
+            ],
+        });
+        let mut doc = doc_with_objects(vec![path], Resources::default());
+        doc.page_area.physical_box = Some(Rect::new(0.0, 0.0, 20.0, 20.0));
+        let bmp = render_page(&doc, 0, 96.0).unwrap();
+        let x = bmp.width / 2;
+        let dark_vertical = (0..bmp.height)
+            .filter(|&y| pixel(&bmp, x, y)[0] < 128)
+            .count();
+        assert!(
+            (1..=2).contains(&dark_vertical),
+            "expected ~1 device pixel stroke height, got {dark_vertical}"
+        );
+    }
+
+    #[test]
+    fn for_print_excludes_non_printable_annotations_and_clips_appearance_boundary() {
+        let mut doc = doc_with_objects(Vec::new(), Resources::default());
+        doc.page_area.physical_box = Some(Rect::new(0.0, 0.0, 20.0, 20.0));
+        doc.pages[0].id = 1;
+        // Annotation with Print="false" and Appearance/@Boundary clipping right half (x >= 10)
+        doc.annotations.push(Annotation {
+            page_id: 1,
+            id: 10,
+            annot_type: "Watermark".into(),
+            creator: "Tester".into(),
+            last_mod_date: "2026-01-01".into(),
+            subtype: None,
+            visible: true,
+            print: false,
+            no_zoom: false,
+            no_rotate: false,
+            read_only: false,
+            remark: None,
+            parameters: Vec::new(),
+            appearance_boundary: Some(Rect::new(0.0, 0.0, 10.0, 20.0)),
+            objects: vec![GraphicObject::Path(PathObject {
+                common: GraphicCommon {
+                    id: 11,
+                    boundary: Rect::new(0.0, 0.0, 20.0, 20.0),
+                    ..Default::default()
+                },
+                stroke: false,
+                fill: true,
+                fill_rule: FillRule::NonZero,
+                fill_color: Some(
+                    Color {
+                        r: 220,
+                        g: 0,
+                        b: 0,
+                        a: 255,
+                    }
+                    .into(),
+                ),
+                stroke_color: None,
+                commands: vec![
+                    PathCommand::MoveTo { x: 0.0, y: 0.0 },
+                    PathCommand::LineTo { x: 20.0, y: 0.0 },
+                    PathCommand::LineTo { x: 20.0, y: 20.0 },
+                    PathCommand::LineTo { x: 0.0, y: 20.0 },
+                    PathCommand::Close,
+                ],
+            })],
+        });
+
+        let screen = render_page(&doc, 0, 96.0).unwrap();
+        let left = pixel(&screen, screen.width / 4, screen.height / 2);
+        let right = pixel(&screen, (screen.width * 3) / 4, screen.height / 2);
+        assert!(
+            left[0] > 180 && left[1] < 40,
+            "inside Appearance/@Boundary must paint: {left:?}"
+        );
+        assert_eq!(
+            right,
+            [255, 255, 255, 255],
+            "outside Appearance/@Boundary must be clipped"
+        );
+
+        let printed = render_page_with(
+            &doc,
+            0,
+            96.0,
+            &RenderOptions {
+                for_print: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let left_print = pixel(&printed, printed.width / 4, printed.height / 2);
+        assert_eq!(
+            left_print,
+            [255, 255, 255, 255],
+            "Print=\"false\" annotation must not render when for_print is true"
+        );
+    }
+
+    #[test]
+    fn odd_dash_pattern_duplicates_and_empty_dash_pattern_resets_inherited_dashes() {
+        let mut resources = Resources::default();
+        resources.draw_params.push(DrawParam {
+            id: 1,
+            relative: None,
+            line_width: Some(2.0),
+            cap: None,
+            join: None,
+            miter_limit: None,
+            dash_offset: Some(0.0),
+            dash_pattern: Some(vec![3.0]), // odd length -> repeats as [3.0, 3.0]
+            fill_color: None,
+            stroke_color: Some(Color::BLACK.into()),
+        });
+        let dashed_line = GraphicObject::Path(PathObject {
+            common: GraphicCommon {
+                id: 2,
+                boundary: Rect::new(0.0, 0.0, 20.0, 20.0),
+                draw_param: Some(1),
+                ..Default::default()
+            },
+            stroke: true,
+            fill: false,
+            fill_rule: FillRule::NonZero,
+            fill_color: None,
+            stroke_color: None,
+            commands: vec![
+                PathCommand::MoveTo { x: 0.0, y: 5.0 },
+                PathCommand::LineTo { x: 20.0, y: 5.0 },
+            ],
+        });
+        let solid_override_line = GraphicObject::Path(PathObject {
+            common: GraphicCommon {
+                id: 3,
+                boundary: Rect::new(0.0, 0.0, 20.0, 20.0),
+                draw_param: Some(1),
+                dash_pattern: Some(Vec::new()), // explicit DashPattern="" resets to solid
+                ..Default::default()
+            },
+            stroke: true,
+            fill: false,
+            fill_rule: FillRule::NonZero,
+            fill_color: None,
+            stroke_color: None,
+            commands: vec![
+                PathCommand::MoveTo { x: 0.0, y: 15.0 },
+                PathCommand::LineTo { x: 20.0, y: 15.0 },
+            ],
+        });
+        let mut doc = doc_with_objects(vec![dashed_line, solid_override_line], resources);
+        doc.page_area.physical_box = Some(Rect::new(0.0, 0.0, 20.0, 20.0));
+        let bmp = render_page(&doc, 0, 96.0).unwrap();
+        let y_dashed = (5.0 / 20.0 * bmp.height as f32).round() as u32;
+        let y_solid = (15.0 / 20.0 * bmp.height as f32).round() as u32;
+        let dashed_white_gaps = (2..bmp.width - 2)
+            .filter(|&x| pixel(&bmp, x, y_dashed)[0] > 240)
+            .count();
+        let solid_white_gaps = (2..bmp.width - 2)
+            .filter(|&x| pixel(&bmp, x, y_solid)[0] > 240)
+            .count();
+        assert!(
+            dashed_white_gaps > 10,
+            "odd DashPattern=[3.0] must render alternating dashes and gaps, found {dashed_white_gaps} white pixels"
+        );
+        assert_eq!(
+            solid_white_gaps, 0,
+            "explicit empty DashPattern=\"\" must override inherited dashes back to solid"
+        );
+    }
+
+    #[test]
+    fn pattern_clips_cell_content_to_width_height() {
+        let overflowing_cell = GraphicObject::Path(PathObject {
+            common: GraphicCommon {
+                id: 1,
+                boundary: Rect::new(0.0, 0.0, 10.0, 10.0),
+                ..Default::default()
+            },
+            stroke: false,
+            fill: true,
+            fill_rule: FillRule::NonZero,
+            fill_color: Some(
+                Color {
+                    r: 0,
+                    g: 0,
+                    b: 220,
+                    a: 255,
+                }
+                .into(),
+            ),
+            stroke_color: None,
+            commands: vec![
+                PathCommand::MoveTo { x: 0.0, y: 0.0 },
+                PathCommand::LineTo { x: 10.0, y: 0.0 },
+                PathCommand::LineTo { x: 10.0, y: 10.0 },
+                PathCommand::LineTo { x: 0.0, y: 10.0 },
+                PathCommand::Close,
+            ],
+        });
+        let pattern = OfdColor::Pattern(PatternColor {
+            alpha: 255,
+            width: 5.0,
+            height: 10.0,
+            x_step: 10.0,
+            y_step: 10.0,
+            reflect: PatternReflect::Normal,
+            relative_to: PatternRelativeTo::Object,
+            ctm: Matrix::IDENTITY,
+            cell_content: vec![overflowing_cell],
+            thumbnail: None,
+        });
+        let rect = GraphicObject::Path(PathObject {
+            common: GraphicCommon {
+                id: 2,
+                boundary: Rect::new(0.0, 0.0, 20.0, 10.0),
+                ..Default::default()
+            },
+            stroke: false,
+            fill: true,
+            fill_rule: FillRule::NonZero,
+            fill_color: Some(pattern),
+            stroke_color: None,
+            commands: vec![
+                PathCommand::MoveTo { x: 0.0, y: 0.0 },
+                PathCommand::LineTo { x: 20.0, y: 0.0 },
+                PathCommand::LineTo { x: 20.0, y: 10.0 },
+                PathCommand::LineTo { x: 0.0, y: 10.0 },
+                PathCommand::Close,
+            ],
+        });
+        let mut doc = doc_with_objects(vec![rect], Resources::default());
+        doc.page_area.physical_box = Some(Rect::new(0.0, 0.0, 20.0, 10.0));
+        let bmp = render_page(&doc, 0, 96.0).unwrap();
+        let y = bmp.height / 2;
+        // Cell [0..5] is blue; gap [5..10] must be clipped to white; next cell [10..15] is blue.
+        let in_cell = pixel(&bmp, (2.5 / 20.0 * bmp.width as f32) as u32, y);
+        let in_gap = pixel(&bmp, (7.5 / 20.0 * bmp.width as f32) as u32, y);
+        let in_next_cell = pixel(&bmp, (12.5 / 20.0 * bmp.width as f32) as u32, y);
+        assert!(
+            in_cell[2] > 180 && in_cell[0] < 40,
+            "inside cell should be blue: {in_cell:?}"
+        );
+        assert_eq!(
+            in_gap,
+            [255, 255, 255, 255],
+            "overflow outside Pattern Width must be clipped"
+        );
+        assert!(
+            in_next_cell[2] > 180 && in_next_cell[0] < 40,
+            "second tile should be blue: {in_next_cell:?}"
+        );
+    }
+
+    #[test]
+    fn object_alpha_composites_fill_and_stroke_in_single_pass_without_double_blending() {
+        let red = Color {
+            r: 255,
+            g: 0,
+            b: 0,
+            a: 255,
+        };
+        let path = GraphicObject::Path(PathObject {
+            common: GraphicCommon {
+                id: 1,
+                boundary: Rect::new(0.0, 0.0, 20.0, 20.0),
+                line_width: Some(4.0),
+                alpha: 128,
+                ..Default::default()
+            },
+            stroke: true,
+            fill: true,
+            fill_rule: FillRule::NonZero,
+            fill_color: Some(red.into()),
+            stroke_color: Some(red.into()),
+            commands: vec![
+                PathCommand::MoveTo { x: 4.0, y: 4.0 },
+                PathCommand::LineTo { x: 16.0, y: 4.0 },
+                PathCommand::LineTo { x: 16.0, y: 16.0 },
+                PathCommand::LineTo { x: 4.0, y: 16.0 },
+                PathCommand::Close,
+            ],
+        });
+        let mut doc = doc_with_objects(vec![path], Resources::default());
+        doc.page_area.physical_box = Some(Rect::new(0.0, 0.0, 20.0, 20.0));
+        let bmp = render_page(&doc, 0, 96.0).unwrap();
+        // Center (fill only) and edge (fill + stroke overlap) must both blend
+        // at ~50% red over white (~[255, 127, 127, 255]), with NO darker double-blended seam.
+        let center = pixel(&bmp, bmp.width / 2, bmp.height / 2);
+        let edge_x = (4.0 / 20.0 * bmp.width as f32).round() as u32;
+        let edge = pixel(&bmp, edge_x, bmp.height / 2);
+        assert!(
+            (center[1] as i16 - 127).abs() <= 2,
+            "expected ~50% blended fill center, got {center:?}"
+        );
+        assert_eq!(
+            edge, center,
+            "fill+stroke overlap at Alpha=128 must not double-blend (edge={edge:?}, center={center:?})"
+        );
     }
 }

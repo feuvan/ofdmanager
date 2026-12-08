@@ -31,7 +31,8 @@ use crate::container::{Container, ContainerLimits};
 use crate::error::{OfdError, Result};
 use crate::model::{Signature, SignatureType};
 use crate::ses::{
-    decode_cms_signed_data, decode_oid_bytes, decode_ses_signature, decode_sm2_rs_64,
+    decode_cms_signed_data, decode_oid_bytes, decode_ses_seal_der, decode_ses_signature,
+    decode_sm2_rs_64, CmsSignerId,
 };
 
 /// Default SM2 distinguishing identifier per GM/T 0009-2012 §10.
@@ -181,10 +182,16 @@ impl SignatureReport {
         !self.references.is_empty() && self.references.iter().all(|r| r.status == DigestStatus::Ok)
     }
 
-    /// True when file digests, `Signature.xml` binding, and mathematical
-    /// cryptographic signature verification all succeeded.
+    /// True when file digests, `Signature.xml` binding, mathematical
+    /// cryptographic signature verification, and (when present) inner `SESeal`
+    /// maker-signature verification all succeeded.
     pub fn crypto_ok(&self) -> bool {
-        self.integrity_ok() && self.crypto_status == CryptoStatus::Verified
+        self.integrity_ok()
+            && self.crypto_status == CryptoStatus::Verified
+            && self
+                .seal_crypto_status
+                .as_ref()
+                .is_none_or(|status| *status == CryptoStatus::Verified)
     }
 }
 
@@ -343,7 +350,7 @@ fn verify_crypto_layer(
         let (signer_cert, trust_status, cert_parsed) =
             parse_and_check_cert(&ses.signer_cert_der, trust_anchors);
 
-        let crypto_status = if data_hash_ok == Some(false) {
+        let crypto_status = if data_hash_ok != Some(true) {
             CryptoStatus::DataHashMismatch
         } else if let Some(ref cert) = cert_parsed {
             verify_signature_with_cert(cert, &ses.sign_alg_oid, &ses.tbs_der, &ses.signature)
@@ -357,7 +364,7 @@ fn verify_crypto_layer(
                     Some(der) => parse_and_check_cert(der, trust_anchors),
                     None => (None, TrustStatus::NoCertificate, None),
                 };
-                let seal_status =
+                let mut seal_status =
                     match (
                         maker_cert_parsed.as_ref(),
                         seal.maker_sign_alg_oid.as_deref(),
@@ -368,6 +375,26 @@ fn verify_crypto_layer(
                         ),
                         _ => None,
                     };
+                // Visual seal spoofing defense (§18.2.1): if a separate Seal/BaseLoc
+                // (`Seal.esl`) exists alongside `SignedValue.dat`, ensure the rendered
+                // `Seal.esl` matches the `SESeal` committed inside `SignedValue.dat`.
+                if let Some(seal_loc) = sig
+                    .seal_loc
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != sv_path)
+                {
+                    let matches_signed_seal = read_entry_flexible(c, seal_loc)
+                        .ok()
+                        .and_then(|esl_bytes| decode_ses_seal_der(&esl_bytes))
+                        .is_some_and(|esl| {
+                            esl.maker_tbs_der == seal.maker_tbs_der
+                                && esl.maker_signature == seal.maker_signature
+                        });
+                    if !matches_signed_seal {
+                        seal_status = Some(CryptoStatus::SignatureInvalid);
+                    }
+                }
                 let meta = SealMetadata {
                     version: seal.version,
                     vid: seal.vid.clone(),
@@ -401,13 +428,21 @@ fn verify_crypto_layer(
             _ => None,
         };
 
-        let cert_der = cms.certificates.first().map(Vec::as_slice);
+        let cert_der = select_cms_signer_cert(&cms.certificates, cms.signer_id.as_ref());
         let (signer_cert, trust_status, cert_parsed) = match cert_der {
             Some(der) => parse_and_check_cert(der, trust_anchors),
             None => (None, TrustStatus::NoCertificate, None),
         };
 
-        let crypto_status = if data_hash_ok == Some(false) {
+        // When signedAttrs is present, RFC 5652 §5.3 requires messageDigest to bind
+        // to Signature.xml; missing or unreadable Signature.xml must not bypass check.
+        let binding_failed = if cms.signed_attrs_set_der.is_some() {
+            data_hash_ok != Some(true)
+        } else {
+            data_hash_ok == Some(false) || (cms.encap_content.is_none() && sig_xml_bytes.is_none())
+        };
+
+        let crypto_status = if binding_failed {
             CryptoStatus::DataHashMismatch
         } else if let Some(ref cert) = cert_parsed {
             let message_to_verify: Option<&[u8]> = cms
@@ -467,6 +502,63 @@ fn verify_crypto_layer(
 
 fn read_entry_flexible(c: &mut Container, path: &str) -> Result<Vec<u8>> {
     c.read_normalized(path)
+}
+
+/// Select the signer certificate matching `SignerInfo.sid` from a CMS certificate
+/// bundle (RFC 5652 §5.3), falling back to the single/first certificate only when
+/// `sid` is absent or cannot be matched against a single-cert bundle.
+fn select_cms_signer_cert<'a>(
+    certificates: &'a [Vec<u8>],
+    signer_id: Option<&CmsSignerId>,
+) -> Option<&'a [u8]> {
+    if certificates.is_empty() {
+        return None;
+    }
+    if let Some(sid) = signer_id {
+        for der in certificates {
+            let Ok(cert) = Certificate::from_der(der) else {
+                continue;
+            };
+            let matched = match sid {
+                CmsSignerId::IssuerAndSerialNumber {
+                    issuer_der,
+                    serial_bytes,
+                } => {
+                    let mut cert_serial = cert.tbs_certificate.serial_number.as_bytes();
+                    while cert_serial.len() > 1 && cert_serial[0] == 0 {
+                        cert_serial = &cert_serial[1..];
+                    }
+                    cert_serial == serial_bytes.as_slice()
+                        && cert.tbs_certificate.issuer.to_der().ok().as_deref()
+                            == Some(issuer_der.as_slice())
+                }
+                CmsSignerId::SubjectKeyIdentifier(ski) => {
+                    cert.tbs_certificate
+                        .extensions
+                        .as_deref()
+                        .unwrap_or(&[])
+                        .iter()
+                        .any(|ext| {
+                            if ext.extn_id.to_string() != "2.5.29.14" {
+                                return false;
+                            }
+                            // SubjectKeyIdentifier extension value is DER OCTET STRING.
+                            let raw = ext.extn_value.as_bytes();
+                            raw == ski.as_slice()
+                                || (raw.len() >= 2 && raw[0] == 0x04 && &raw[2..] == ski.as_slice())
+                        })
+                }
+            };
+            if matched {
+                return Some(der.as_slice());
+            }
+        }
+    }
+    if certificates.len() == 1 || signer_id.is_none() {
+        certificates.first().map(Vec::as_slice)
+    } else {
+        None
+    }
 }
 
 fn matches_signature_xml_hash(expected: &[u8], alg_oid: &str, xml_bytes: &[u8]) -> bool {
@@ -817,6 +909,35 @@ mod tests {
         assert_eq!(report_for("/protected.xml"), DigestStatus::FileMissing);
         assert_eq!(report_for("Protected.xml"), DigestStatus::ReadError);
         assert_eq!(report_for("/Dir\\Protected.xml"), DigestStatus::ReadError);
+    }
+
+    #[test]
+    fn crypto_ok_requires_verified_inner_seal_maker_signature() {
+        let base = SignatureReport {
+            id: "s1".into(),
+            sig_type: SignatureType::Seal,
+            signature_xml_path: "/Doc_0/Signs/Sign_0/Signature.xml".into(),
+            provider: None,
+            signature_method: None,
+            signature_date_time: None,
+            references: vec![ReferenceReport {
+                file_ref: "/Doc_0/Document.xml".into(),
+                method: "SM3".into(),
+                status: DigestStatus::Ok,
+            }],
+            format: SignatureFormat::SesV4,
+            data_hash_ok: Some(true),
+            crypto_status: CryptoStatus::Verified,
+            seal_crypto_status: Some(CryptoStatus::SignatureInvalid),
+            seal_info: None,
+            signer_cert: None,
+            trust_status: TrustStatus::UntrustedNoAnchor,
+        };
+        assert!(!base.crypto_ok());
+
+        let mut ok_report = base;
+        ok_report.seal_crypto_status = Some(CryptoStatus::Verified);
+        assert!(ok_report.crypto_ok());
     }
 
     fn archive(entries: &[(&str, &[u8])]) -> Vec<u8> {

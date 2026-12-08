@@ -12,12 +12,82 @@ export interface PageSummary {
 export interface OutlineNode {
   title: string;
   pageIndex: number | null;
+  expanded: boolean;
   children: OutlineNode[];
 }
 
 export interface FontSubstitution {
   declaredFamily: string;
   resolvedFamily: string;
+}
+
+export interface CustomDataEntry {
+  name: string;
+  value: string;
+}
+
+export interface PermissionsDto {
+  edit: boolean;
+  annot: boolean;
+  export: boolean;
+  signature: boolean;
+  watermark: boolean;
+  printScreen: boolean;
+  printable: boolean;
+  printCopies: number;
+  validStart: string | null;
+  validEnd: string | null;
+}
+
+export interface VPreferencesDto {
+  pageMode: string | null;
+  pageLayout: string | null;
+  tabDisplay: string | null;
+  hideToolbar: boolean;
+  hideMenubar: boolean;
+  hideWindowUi: boolean;
+  zoomMode: string | null;
+  zoom: number | null;
+}
+
+export interface AttachmentDto {
+  id: string;
+  name: string;
+  format: string | null;
+  creationDate: string | null;
+  modDate: string | null;
+  sizeBytes: number;
+  visible: boolean;
+  usage: string;
+  fileLoc: string;
+}
+
+export interface CustomTagDto {
+  namespace: string;
+  schemaLoc: string | null;
+  fileLoc: string;
+  preview: string | null;
+}
+
+export interface AnnotationDto {
+  id: number;
+  pageIndex: number | null;
+  annotType: string;
+  subtype: string | null;
+  creator: string;
+  lastModDate: string;
+  remark: string | null;
+  visible: boolean;
+  print: boolean;
+}
+
+export interface PageLinkDto {
+  pageIndex: number;
+  rects: RectMm[];
+  kind: "goto" | "uri" | "gotoA";
+  targetPageIndex: number | null;
+  uri: string | null;
+  attachId: string | null;
 }
 
 export interface DocumentSummary {
@@ -30,9 +100,20 @@ export interface DocumentSummary {
   title: string | null;
   author: string | null;
   subject: string | null;
+  abstractText: string | null;
   creator: string | null;
   creationDate: string | null;
+  modDate: string | null;
   docId: string | null;
+  docUsage: string | null;
+  keywords: string[];
+  customDatas: CustomDataEntry[];
+  permissions: PermissionsDto | null;
+  vPreferences: VPreferencesDto | null;
+  attachments: AttachmentDto[];
+  customTags: CustomTagDto[];
+  annotations: AnnotationDto[];
+  pageLinks: PageLinkDto[];
   warningCount: number;
   signatureCount: number;
   sealCount: number;
@@ -334,6 +415,26 @@ export async function revealExportedFile(path: string) {
 
 export async function openExportedFile(path: string) {
   return invoke<void>("open_path", { path });
+}
+
+export async function chooseAttachmentSaveDestination(
+  name: string,
+  format: string | null,
+) {
+  const hasExt = /\.[a-z0-9]{1,8}$/i.test(name);
+  const ext = format?.replace(/^\./, "").trim();
+  const defaultPath = !hasExt && ext ? `${name}.${ext}` : name;
+  return save({
+    defaultPath,
+  });
+}
+
+export async function saveAttachment(attachmentId: string, destPath: string) {
+  return invoke<number>("save_attachment", { attachmentId, destPath });
+}
+
+export async function openExternalUrl(url: string) {
+  return invoke<void>("open_external_url", { url });
 }
 
 export async function listenForExportProgress(

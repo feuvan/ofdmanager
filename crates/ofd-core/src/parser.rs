@@ -167,8 +167,12 @@ pub fn parse_with_limits(bytes: Vec<u8>, limits: ContainerLimits) -> Result<OfdP
             .unwrap_or_default();
         let doc_root = child_text(doc_body, "DocRoot")
             .filter(|path| !path.is_empty())
+            .map(|path| join("", &path))
+            .filter(|path| !path.is_empty())
             .ok_or_else(|| OfdError::Malformed("DocBody missing required DocRoot".into()))?;
-        let signatures = child_text(doc_body, "Signatures");
+        let signatures = child_text(doc_body, "Signatures")
+            .map(|path| join("", &path))
+            .filter(|path| !path.is_empty());
         let mut document = parse_document(&mut c, &doc_root, signatures, metadata, &mut budget)?;
         let mut path_warnings = c.take_compatibility_path_warnings();
         if !ofd_warnings.is_empty() || !path_warnings.is_empty() {
@@ -190,14 +194,100 @@ pub fn parse_with_limits(bytes: Vec<u8>, limits: ContainerLimits) -> Result<OfdP
 }
 
 fn parse_doc_info(node: Node) -> Metadata {
+    let keywords = child(node, "Keywords")
+        .map(|kw| {
+            kw.children()
+                .filter(|n| local(n) == "Keyword")
+                .filter_map(|n| n.text().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let custom_datas = child(node, "CustomDatas")
+        .map(|cd| {
+            cd.children()
+                .filter(|n| local(n) == "CustomData")
+                .filter_map(|n| {
+                    let name = n.attribute("Name")?.trim();
+                    if name.is_empty() {
+                        return None;
+                    }
+                    Some((name.to_string(), n.text().unwrap_or("").trim().to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     Metadata {
         title: child_text(node, "Title"),
         author: child_text(node, "Author"),
         subject: child_text(node, "Subject"),
+        abstract_text: child_text(node, "Abstract"),
         creator: child_text(node, "Creator"),
         creator_version: child_text(node, "CreatorVersion"),
         creation_date: child_text(node, "CreationDate"),
+        mod_date: child_text(node, "ModDate"),
         doc_id: child_text(node, "DocID"),
+        doc_usage: child_text(node, "DocUsage"),
+        cover: child_text(node, "Cover"),
+        keywords,
+        custom_datas,
+    }
+}
+
+fn parse_permissions(node: Node) -> Permissions {
+    let bool_child = |name: &str, default: bool| {
+        child_text(node, name)
+            .as_deref()
+            .and_then(parse_xs_boolean)
+            .unwrap_or(default)
+    };
+    let print_node = child(node, "Print");
+    let printable = print_node
+        .map(|p| attr_xs_boolean(p, "Printable", true))
+        .unwrap_or(true);
+    let print_copies = print_node
+        .and_then(|p| p.attribute("Copies"))
+        .and_then(|s| s.trim().parse::<i32>().ok())
+        .unwrap_or(-1);
+    let valid_period = child(node, "ValidPeriod");
+    let valid_start = valid_period
+        .and_then(|vp| vp.attribute("StartDate"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let valid_end = valid_period
+        .and_then(|vp| vp.attribute("EndDate"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    Permissions {
+        edit: bool_child("Edit", true),
+        annot: bool_child("Annot", true),
+        export: bool_child("Export", true),
+        signature: bool_child("Signature", true),
+        watermark: bool_child("Watermark", true),
+        print_screen: bool_child("PrintScreen", true),
+        printable,
+        print_copies,
+        valid_start,
+        valid_end,
+    }
+}
+
+fn parse_v_preferences(node: Node) -> VPreferences {
+    let bool_child = |name: &str, default: bool| {
+        child_text(node, name)
+            .as_deref()
+            .and_then(parse_xs_boolean)
+            .unwrap_or(default)
+    };
+    VPreferences {
+        page_mode: child_text(node, "PageMode"),
+        page_layout: child_text(node, "PageLayout"),
+        tab_display: child_text(node, "TabDisplay"),
+        hide_toolbar: bool_child("HideToolbar", false),
+        hide_menubar: bool_child("HideMenubar", false),
+        hide_window_ui: bool_child("HideWindowUI", false),
+        zoom_mode: child_text(node, "ZoomMode"),
+        zoom: child_text(node, "Zoom").and_then(|s| parse_f32(&s)),
     }
 }
 
@@ -376,7 +466,10 @@ fn parse_document(
                 );
             }
             let default_z_order = parse_layer_kind(tpl.attribute("ZOrder"), LayerKind::Background);
-            let layers = parse_page_layers_with_default(px.root_element(), default_z_order);
+            let mut layers = parse_page_layers(px.root_element());
+            // Preserve the template's internal z-order (Background -> Body -> Foreground -> Custom)
+            // before mapping its layers into the referencing page's template ZOrder band (§7.7).
+            layers.sort_by_key(|layer| layer_kind_rank(layer.kind));
             let stats = graphic_stats_for_layers(&layers)?;
             templates
                 .entry(id.to_string())
@@ -482,6 +575,33 @@ fn parse_document(
         );
     }
 
+    // Embedded attachments (GB/T 33190 Ch 20, referenced from Document.xml).
+    let mut attachments = Vec::new();
+    if let Some(attachments_ref) = child_text(root, "Attachments") {
+        parse_attachments(
+            c,
+            &join(&dir, &attachments_ref),
+            &mut attachments,
+            &mut warnings,
+            budget,
+        )?;
+    }
+
+    // Structured semantic tags (GB/T 33190 Ch 16, referenced from Document.xml).
+    let mut custom_tags = Vec::new();
+    if let Some(custom_tags_ref) = child_text(root, "CustomTags") {
+        parse_custom_tags(
+            c,
+            &join(&dir, &custom_tags_ref),
+            &mut custom_tags,
+            &mut warnings,
+            budget,
+        )?;
+    }
+
+    let permissions = child(root, "Permissions").map(parse_permissions);
+    let v_preferences = child(root, "VPreferences").map(parse_v_preferences);
+
     validate_resource_references(
         &pages,
         &annotations,
@@ -497,11 +617,11 @@ fn parse_document(
     }
 
     // Document navigation: bookmarks, actions (event DO), and the outline tree.
-    // Outline nodes target a page by object id, resolved here to a page index.
+    // Outline nodes target a page by object id (or named bookmark), resolved here to a page index.
     let page_index = index_pages_first(&pages);
     let bookmarks = parse_bookmarks(root);
     let doc_actions = parse_actions(root);
-    let outline = parse_outlines(root, &page_index);
+    let outline = parse_outlines(root, &page_index, &bookmarks);
 
     Ok(Document {
         max_unit_id,
@@ -512,6 +632,10 @@ fn parse_document(
         outline,
         bookmarks,
         actions: doc_actions,
+        permissions,
+        v_preferences,
+        attachments,
+        custom_tags,
         metadata,
         seals,
         annotations,
@@ -695,12 +819,14 @@ fn parse_annotations(
                     "Annotation {path}: Annot {id} missing required Appearance"
                 ));
             }
-            let appearance_boundary = app
-                .and_then(|appearance| appearance.attribute("Boundary"))
-                .and_then(parse_rect);
-            if app.is_some() && appearance_boundary.is_none() {
+            // Per Annotation.xsd (GB/T 33190 Appendix A.8), Appearance/@Boundary is
+            // optional (defaulting to the page coordinate origin when omitted). Only
+            // warn if the attribute is present but cannot be parsed as ST_Box.
+            let raw_boundary = app.and_then(|appearance| appearance.attribute("Boundary"));
+            let appearance_boundary = raw_boundary.and_then(parse_rect);
+            if raw_boundary.is_some() && appearance_boundary.is_none() {
                 warnings.push(format!(
-                    "Annotation {path}: Annot {id} Appearance missing valid required Boundary"
+                    "Annotation {path}: Annot {id} Appearance has invalid Boundary"
                 ));
             }
             let (ox, oy) = appearance_boundary
@@ -1036,13 +1162,12 @@ fn parse_page(
         if area.is_none() {
             area = template.area;
         }
-        let override_kind = tpl_ref
+        let effective_z_order = tpl_ref
             .attribute("ZOrder")
-            .map(|value| parse_layer_kind(Some(value), template.default_z_order));
+            .map(|value| parse_layer_kind(Some(value), template.default_z_order))
+            .unwrap_or(template.default_z_order);
         layers.extend(template.layers.iter().cloned().map(|mut layer| {
-            if let Some(kind) = override_kind {
-                layer.kind = kind;
-            }
+            layer.kind = effective_z_order;
             layer
         }));
     }
@@ -1328,10 +1453,9 @@ fn parse_common(node: Node) -> GraphicCommon {
         join: node.attribute("Join").map(|s| parse_join(Some(s))),
         miter_limit: node.attribute("MiterLimit").and_then(parse_f32),
         dash_offset: node.attribute("DashOffset").and_then(parse_f32),
-        dash_pattern: node
-            .attribute("DashPattern")
-            .map(parse_floats)
-            .filter(|v| !v.is_empty()),
+        // Preserve explicit empty `DashPattern=""` as `Some(Vec::new())` so an
+        // object can override an inherited dashed DrawParam back to solid.
+        dash_pattern: node.attribute("DashPattern").map(parse_floats),
         alpha: node
             .attribute("Alpha")
             .and_then(parse_f32)
@@ -1526,35 +1650,213 @@ fn parse_bookmarks(root: Node) -> Vec<Bookmark> {
         .collect()
 }
 
-/// Parse a document's `Outlines` (§7) into [`OutlineItem`]s, resolving each
-/// node's target page (via its first `Goto/Dest`) to a page index.
-fn parse_outlines(root: Node, page_index: &HashMap<u64, usize>) -> Vec<OutlineItem> {
+/// Parse a document's `Outlines` (§7.8) into [`OutlineItem`]s, resolving each
+/// node's target page (via its first `Goto/Dest` or `Goto/Bookmark`) to a page index.
+fn parse_outlines(
+    root: Node,
+    page_index: &HashMap<u64, usize>,
+    bookmarks: &[Bookmark],
+) -> Vec<OutlineItem> {
     let Some(outlines) = child(root, "Outlines") else {
         return Vec::new();
     };
     outlines
         .children()
         .filter(|n| local(n) == "OutlineElem")
-        .map(|e| parse_outline_elem(e, page_index))
+        .map(|e| parse_outline_elem(e, page_index, bookmarks))
         .collect()
 }
 
-fn parse_outline_elem(node: Node, page_index: &HashMap<u64, usize>) -> OutlineItem {
+fn parse_outline_elem(
+    node: Node,
+    page_index: &HashMap<u64, usize>,
+    bookmarks: &[Bookmark],
+) -> OutlineItem {
     let actions = parse_actions(node);
     let target_page = actions.iter().find_map(|a| match &a.kind {
         ActionKind::Goto(GotoTarget::Dest(d)) => page_index.get(&d.page_id).copied(),
+        ActionKind::Goto(GotoTarget::Bookmark(name)) => bookmarks
+            .iter()
+            .find(|b| b.name == *name)
+            .and_then(|b| b.dest.as_ref())
+            .and_then(|d| page_index.get(&d.page_id).copied()),
         _ => None,
     });
     OutlineItem {
         title: node.attribute("Title").unwrap_or("").to_string(),
         page_index: target_page,
+        expanded: attr_xs_boolean(node, "Expanded", true),
+        count: node.attribute("Count").and_then(|s| s.trim().parse().ok()),
         children: node
             .children()
             .filter(|n| local(n) == "OutlineElem")
-            .map(|c| parse_outline_elem(c, page_index))
+            .map(|c| parse_outline_elem(c, page_index, bookmarks))
             .collect(),
         actions,
     }
+}
+
+/// Parse `Attachments.xml` (GB/T 33190 Ch 20 / Appendix A.11) and load each
+/// referenced attachment payload bounded by the container's decompression limits.
+fn parse_attachments(
+    c: &mut Container,
+    attachments_path: &str,
+    out: &mut Vec<Attachment>,
+    warnings: &mut Vec<String>,
+    budget: &mut ParseBudget,
+) -> Result<()> {
+    let list_xml = match read_str(c, attachments_path) {
+        Ok(xml) => xml,
+        Err(err @ OfdError::ResourceLimit(_)) => return Err(err),
+        Err(_) => {
+            warnings.push(format!("Attachments {attachments_path}: unreadable"));
+            return Ok(());
+        }
+    };
+    let Ok(list) = XmlDoc::parse(&list_xml) else {
+        warnings.push(format!("Attachments {attachments_path}: malformed xml"));
+        return Ok(());
+    };
+    if let Err(error) = validate_ofd_root(list.root_element(), "Attachments", attachments_path) {
+        warnings.push(format!("Attachments {attachments_path}: {error}"));
+        return Ok(());
+    }
+    warn_nonstandard_namespaces(list.root_element(), attachments_path, warnings);
+    validate_xml_structure_with_budget(list.root_element(), budget)?;
+    let dir = parent_dir(attachments_path);
+
+    for node in list
+        .root_element()
+        .children()
+        .filter(|n| local(n) == "Attachment")
+    {
+        let id = node.attribute("ID").unwrap_or("").trim().to_string();
+        let name = node.attribute("Name").unwrap_or("").trim().to_string();
+        if id.is_empty() {
+            warnings.push(format!(
+                "Attachments {attachments_path}: Attachment {name:?} missing required ID"
+            ));
+        }
+        if name.is_empty() {
+            warnings.push(format!(
+                "Attachments {attachments_path}: Attachment {id:?} missing required Name"
+            ));
+        }
+        let Some(raw_loc) = child_text(node, "FileLoc") else {
+            warnings.push(format!(
+                "Attachments {attachments_path}: Attachment {id:?} missing required FileLoc"
+            ));
+            continue;
+        };
+        let file_loc = join(&dir, &raw_loc);
+        let data = match c.read_normalized(&file_loc) {
+            Ok(bytes) => bytes,
+            Err(err @ OfdError::ResourceLimit(_)) => return Err(err),
+            Err(_) => {
+                warnings.push(format!("Attachment {file_loc}: unreadable"));
+                Vec::new()
+            }
+        };
+        out.push(Attachment {
+            id,
+            name,
+            format: node
+                .attribute("Format")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            creation_date: node
+                .attribute("CreationDate")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            mod_date: node
+                .attribute("ModDate")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            size_kb: node
+                .attribute("Size")
+                .and_then(|s| s.trim().parse::<f64>().ok())
+                .filter(|v| v.is_finite() && *v >= 0.0),
+            visible: attr_xs_boolean(node, "Visible", true),
+            usage: node
+                .attribute("Usage")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("none")
+                .to_string(),
+            file_loc,
+            data,
+        });
+    }
+    Ok(())
+}
+
+/// Parse `CustomTags.xml` (GB/T 33190 Ch 16 / Appendix A.9). Accepts both
+/// `@NameSpace` (normative XSD) and `@TypeID` (§16 Table 63).
+fn parse_custom_tags(
+    c: &mut Container,
+    tags_path: &str,
+    out: &mut Vec<CustomTag>,
+    warnings: &mut Vec<String>,
+    budget: &mut ParseBudget,
+) -> Result<()> {
+    let list_xml = match read_str(c, tags_path) {
+        Ok(xml) => xml,
+        Err(err @ OfdError::ResourceLimit(_)) => return Err(err),
+        Err(_) => {
+            warnings.push(format!("CustomTags {tags_path}: unreadable"));
+            return Ok(());
+        }
+    };
+    let Ok(list) = XmlDoc::parse(&list_xml) else {
+        warnings.push(format!("CustomTags {tags_path}: malformed xml"));
+        return Ok(());
+    };
+    if let Err(error) = validate_ofd_root(list.root_element(), "CustomTags", tags_path) {
+        warnings.push(format!("CustomTags {tags_path}: {error}"));
+        return Ok(());
+    }
+    warn_nonstandard_namespaces(list.root_element(), tags_path, warnings);
+    validate_xml_structure_with_budget(list.root_element(), budget)?;
+    let dir = parent_dir(tags_path);
+
+    for node in list
+        .root_element()
+        .children()
+        .filter(|n| local(n) == "CustomTag")
+    {
+        let raw_ns = node
+            .attribute("NameSpace")
+            .or_else(|| node.attribute("TypeID"));
+        if raw_ns.is_none() {
+            warnings.push(format!(
+                "CustomTags {tags_path}: CustomTag missing required NameSpace"
+            ));
+        }
+        let namespace = raw_ns.unwrap_or("").trim().to_string();
+        let schema_loc = child_text(node, "SchemaLoc").map(|s| join(&dir, &s));
+        let Some(raw_loc) = child_text(node, "FileLoc") else {
+            warnings.push(format!(
+                "CustomTags {tags_path}: CustomTag {namespace:?} missing required FileLoc"
+            ));
+            continue;
+        };
+        let file_loc = join(&dir, &raw_loc);
+        let content = match read_str(c, &file_loc) {
+            Ok(xml) => Some(xml),
+            Err(err @ OfdError::ResourceLimit(_)) => return Err(err),
+            Err(_) => {
+                warnings.push(format!("CustomTag {file_loc}: unreadable"));
+                None
+            }
+        };
+        out.push(CustomTag {
+            namespace,
+            schema_loc,
+            file_loc,
+            content,
+        });
+    }
+    Ok(())
 }
 
 fn parse_cap(s: Option<&str>) -> LineCap {
@@ -1608,54 +1910,94 @@ fn parse_clips(node: Node) -> Vec<Clip> {
     out
 }
 
+fn parse_cg_transform(cg: Node) -> CgTransform {
+    let glyphs: Vec<u16> = child(cg, "Glyphs")
+        .and_then(|g| g.text())
+        .map(|s| {
+            s.split(|c: char| c == ',' || c.is_ascii_whitespace())
+                .filter(|t| !t.is_empty())
+                // Package parsing validates every token first. Retaining a
+                // `.notdef` slot here also keeps direct/internal callers
+                // aligned instead of shifting later glyph ids left.
+                .map(|t| t.parse::<u16>().unwrap_or(0))
+                .collect()
+        })
+        .unwrap_or_default();
+    CgTransform {
+        code_position: cg
+            .attribute("CodePosition")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0),
+        code_count: cg
+            .attribute("CodeCount")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1),
+        glyph_count: cg
+            .attribute("GlyphCount")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or_else(|| glyphs.len().max(1))
+            .min(MAX_TEXT_SLOTS),
+        glyphs,
+    }
+}
+
+fn resolve_cg_code_position(raw_pos: usize, run_offset: usize, run_len: usize) -> usize {
+    // Per GB/T 33190 §11.4 / Page.xsd `CT_Text`, `<CGTransform>` precedes its
+    // `<TextCode>` with a 0-based `CodePosition` relative to that `TextCode`.
+    // Shift run-local positions into TextObject-wide coordinates while still
+    // tolerating legacy producers that already emit TextObject-global offsets.
+    if run_offset > 0 && raw_pos < run_len {
+        run_offset.saturating_add(raw_pos)
+    } else {
+        raw_pos
+    }
+}
+
 fn parse_text(node: Node) -> TextObject {
     let mut runs = Vec::new();
+    let mut cg_transforms = Vec::new();
+    let mut pending_cgs: Vec<CgTransform> = Vec::new();
     let mut last_x = 0.0;
     let mut last_y = 0.0;
-    for tc in node.children().filter(|n| local(n) == "TextCode") {
-        let origin_x = tc.attribute("X").and_then(parse_f32).unwrap_or(last_x);
-        let origin_y = tc.attribute("Y").and_then(parse_f32).unwrap_or(last_y);
-        last_x = origin_x;
-        last_y = origin_y;
-        runs.push(TextRun {
-            text: decode_text_code(&clean_text_code(tc.text().unwrap_or(""))),
-            origin_x,
-            origin_y,
-            delta_x: parse_deltas(tc.attribute("DeltaX").unwrap_or("")),
-            delta_y: parse_deltas(tc.attribute("DeltaY").unwrap_or("")),
-        });
+    let mut cumulative_codes = 0usize;
+
+    for child_node in node.children() {
+        match local(&child_node) {
+            "CGTransform" => {
+                pending_cgs.push(parse_cg_transform(child_node));
+            }
+            "TextCode" => {
+                let origin_x = child_node
+                    .attribute("X")
+                    .and_then(parse_f32)
+                    .unwrap_or(last_x);
+                let origin_y = child_node
+                    .attribute("Y")
+                    .and_then(parse_f32)
+                    .unwrap_or(last_y);
+                last_x = origin_x;
+                last_y = origin_y;
+                let text = decode_text_code(&clean_text_code(child_node.text().unwrap_or("")));
+                let run_len = text.chars().count();
+                for mut cg in pending_cgs.drain(..) {
+                    cg.code_position =
+                        resolve_cg_code_position(cg.code_position, cumulative_codes, run_len);
+                    cg_transforms.push(cg);
+                }
+                cumulative_codes = cumulative_codes.saturating_add(run_len);
+                runs.push(TextRun {
+                    text,
+                    origin_x,
+                    origin_y,
+                    delta_x: parse_deltas(child_node.attribute("DeltaX").unwrap_or("")),
+                    delta_y: parse_deltas(child_node.attribute("DeltaY").unwrap_or("")),
+                });
+            }
+            _ => {}
+        }
     }
-    let mut cg_transforms = Vec::new();
-    for cg in node.children().filter(|n| local(n) == "CGTransform") {
-        let glyphs: Vec<u16> = child(cg, "Glyphs")
-            .and_then(|g| g.text())
-            .map(|s| {
-                s.split(|c: char| c == ',' || c.is_ascii_whitespace())
-                    .filter(|t| !t.is_empty())
-                    // Package parsing validates every token first. Retaining a
-                    // `.notdef` slot here also keeps direct/internal callers
-                    // aligned instead of shifting later glyph ids left.
-                    .map(|t| t.parse::<u16>().unwrap_or(0))
-                    .collect()
-            })
-            .unwrap_or_default();
-        cg_transforms.push(CgTransform {
-            code_position: cg
-                .attribute("CodePosition")
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0),
-            code_count: cg
-                .attribute("CodeCount")
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(1),
-            glyph_count: cg
-                .attribute("GlyphCount")
-                .and_then(|s| s.parse().ok())
-                .unwrap_or_else(|| glyphs.len().max(1))
-                .min(MAX_TEXT_SLOTS),
-            glyphs,
-        });
-    }
+    // Preserve any trailing legacy CGTransforms emitted after the last TextCode.
+    cg_transforms.extend(pending_cgs);
 
     TextObject {
         common: parse_common(node),
@@ -1711,10 +2053,7 @@ fn parse_image(node: Node) -> ImageObject {
                 .and_then(parse_f32)
                 .unwrap_or(0.0),
             dash_offset: b.attribute("DashOffset").and_then(parse_f32).unwrap_or(0.0),
-            dash_pattern: b
-                .attribute("DashPattern")
-                .map(parse_floats)
-                .filter(|pattern| !pattern.is_empty()),
+            dash_pattern: b.attribute("DashPattern").map(parse_floats),
             color: inline_color(b, "BorderColor"),
         }),
     }
@@ -2096,10 +2435,8 @@ fn parse_resources(
                         join: d.attribute("Join").map(|s| parse_join(Some(s))),
                         miter_limit: d.attribute("MiterLimit").and_then(parse_f32),
                         dash_offset: d.attribute("DashOffset").and_then(parse_f32),
-                        dash_pattern: d
-                            .attribute("DashPattern")
-                            .map(parse_floats)
-                            .filter(|v| !v.is_empty()),
+                        // Preserve explicit empty `DashPattern=""` so derived DrawParams can reset to solid.
+                        dash_pattern: d.attribute("DashPattern").map(parse_floats),
                         fill_color: inline_color(d, "FillColor"),
                         stroke_color: inline_color(d, "StrokeColor"),
                     });
@@ -2571,7 +2908,9 @@ fn decode_xml(bytes: &[u8], path: &str) -> Result<String> {
     match xml_declared_encoding(bytes).as_deref() {
         None | Some("utf-8") | Some("utf8") => String::from_utf8(bytes.to_vec())
             .map_err(|error| OfdError::Xml(format!("invalid UTF-8 XML in {path}: {error}"))),
-        Some("gb18030") => decode_xml_with(encoding_rs::GB18030, bytes, "GB18030", path),
+        Some("gb18030") | Some("gbk") | Some("gb2312") => {
+            decode_xml_with(encoding_rs::GB18030, bytes, "GB18030", path)
+        }
         Some(encoding) => Err(OfdError::Xml(format!(
             "unsupported XML encoding {encoding:?} in {path}"
         ))),
@@ -2836,10 +3175,14 @@ fn parse_pattern(node: Node, alpha: u8) -> Option<PatternColor> {
         .attribute("CTM")
         .and_then(parse_matrix)
         .unwrap_or(Matrix::IDENTITY);
-    let cell_content = child(node, "CellContent")
-        .map(parse_page_block_children)
-        .unwrap_or_default();
-    let thumbnail = child_text(node, "Thumbnail").and_then(|s| s.parse().ok());
+    let cell_node = child(node, "CellContent");
+    let cell_content = cell_node.map(parse_page_block_children).unwrap_or_default();
+    // Per Page.xsd (Appendix A.6), Thumbnail is an attribute on CellContent; keep
+    // child <Thumbnail> as a fallback for legacy producers.
+    let thumbnail = cell_node
+        .and_then(|cc| cc.attribute("Thumbnail"))
+        .and_then(|s| s.parse().ok())
+        .or_else(|| child_text(node, "Thumbnail").and_then(|s| s.parse().ok()));
     Some(PatternColor {
         alpha,
         width,
@@ -3052,36 +3395,51 @@ fn keep_whitespace_run(run: &str, out: &mut String) {
     }
 }
 
-/// Decode OFD TextCode backslash hex escapes (`\4E2D`) while leaving literal
-/// text untouched. Invalid escapes are preserved verbatim.
+fn parse_four_hex_digits(s: &str) -> Option<(u32, usize)> {
+    let bytes = s.as_bytes();
+    if bytes.len() < 4 || !bytes[..4].iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    let cp = u32::from_str_radix(&s[..4], 16).ok()?;
+    Some((cp, 4))
+}
+
+/// Decode OFD TextCode backslash hex escapes (`\4E2D`, including UTF-16
+/// surrogate pairs like `\D840\DC00`) while leaving literal text untouched.
+/// Invalid escapes are preserved verbatim.
 fn decode_text_code(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
-    while let Some(ch) = chars.next() {
+    let mut rest = s;
+    while let Some(ch) = rest.chars().next() {
+        let next_rest = &rest[ch.len_utf8()..];
         if ch != '\\' {
             out.push(ch);
+            rest = next_rest;
             continue;
         }
-        let mut hex = String::new();
-        for _ in 0..4 {
-            match chars.peek().copied().filter(|c| c.is_ascii_hexdigit()) {
-                Some(c) => {
-                    hex.push(c);
-                    chars.next();
+        if let Some((cp, len)) = parse_four_hex_digits(next_rest) {
+            if (0xD800..=0xDBFF).contains(&cp) {
+                let tail = &next_rest[len..];
+                if let Some(after_slash) = tail.strip_prefix('\\') {
+                    if let Some((lo, lo_len)) = parse_four_hex_digits(after_slash) {
+                        if (0xDC00..=0xDFFF).contains(&lo) {
+                            let scalar = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                            if let Some(decoded) = char::from_u32(scalar) {
+                                out.push(decoded);
+                                rest = &after_slash[lo_len..];
+                                continue;
+                            }
+                        }
+                    }
                 }
-                None => break,
-            }
-        }
-        if hex.len() == 4 {
-            if let Ok(cp) = u32::from_str_radix(&hex, 16) {
-                if let Some(decoded) = char::from_u32(cp) {
-                    out.push(decoded);
-                    continue;
-                }
+            } else if let Some(decoded) = char::from_u32(cp) {
+                out.push(decoded);
+                rest = &next_rest[len..];
+                continue;
             }
         }
         out.push('\\');
-        out.push_str(&hex);
+        rest = next_rest;
     }
     out
 }
@@ -3171,37 +3529,57 @@ fn validate_graphic_limits_with_budget(
         matches!(local(n), "Text" | "TextObject") && n.children().any(|c| local(&c) == "TextCode")
     }) {
         let mut source_codes = 0usize;
-        for code in text.children().filter(|n| local(n) == "TextCode") {
-            let decoded_codes = decode_text_code(&clean_text_code(code.text().unwrap_or("")))
-                .chars()
-                .count();
-            source_codes = source_codes
-                .checked_add(decoded_codes)
-                .ok_or_else(|| OfdError::ResourceLimit("text code count overflow".into()))?;
-            if source_codes > MAX_TEXT_SLOTS {
-                return Err(OfdError::ResourceLimit(format!(
-                    "text object exceeds {MAX_TEXT_SLOTS} source-code slots"
-                )));
-            }
-            for attr in ["DeltaX", "DeltaY"] {
-                if let Some(value) = code.attribute(attr) {
-                    let (count, delta_error) = validate_delta_count_best_effort(value)?;
-                    if let Some(message) = delta_error {
-                        record_malformed(&mut malformed, message);
-                    }
-                    let count = count as u64;
-                    expanded_model_items =
-                        expanded_model_items.checked_add(count).ok_or_else(|| {
-                            OfdError::ResourceLimit("expanded delta model count overflow".into())
-                        })?;
+        let mut cg_entries: Vec<(Node<'_, '_>, usize, usize)> = Vec::new();
+        let mut pending_cgs: Vec<Node<'_, '_>> = Vec::new();
+        for child_node in text.children() {
+            match local(&child_node) {
+                "CGTransform" => {
+                    pending_cgs.push(child_node);
                 }
+                "TextCode" => {
+                    let decoded_codes =
+                        decode_text_code(&clean_text_code(child_node.text().unwrap_or("")))
+                            .chars()
+                            .count();
+                    let run_offset = source_codes;
+                    source_codes = source_codes.checked_add(decoded_codes).ok_or_else(|| {
+                        OfdError::ResourceLimit("text code count overflow".into())
+                    })?;
+                    if source_codes > MAX_TEXT_SLOTS {
+                        return Err(OfdError::ResourceLimit(format!(
+                            "text object exceeds {MAX_TEXT_SLOTS} source-code slots"
+                        )));
+                    }
+                    for cg in pending_cgs.drain(..) {
+                        cg_entries.push((cg, run_offset, decoded_codes));
+                    }
+                    for attr in ["DeltaX", "DeltaY"] {
+                        if let Some(value) = child_node.attribute(attr) {
+                            let (count, delta_error) = validate_delta_count_best_effort(value)?;
+                            if let Some(message) = delta_error {
+                                record_malformed(&mut malformed, message);
+                            }
+                            let count = count as u64;
+                            expanded_model_items =
+                                expanded_model_items.checked_add(count).ok_or_else(|| {
+                                    OfdError::ResourceLimit(
+                                        "expanded delta model count overflow".into(),
+                                    )
+                                })?;
+                        }
+                    }
+                }
+                _ => {}
             }
+        }
+        for cg in pending_cgs {
+            cg_entries.push((cg, 0, source_codes));
         }
 
         let mut explicit_glyphs = 0usize;
         let mut listed_glyphs = 0usize;
         let mut spans = Vec::new();
-        for cg in text.children().filter(|n| local(n) == "CGTransform") {
+        for (cg, run_offset, run_len) in cg_entries {
             let mut glyph_list_len = 0usize;
             if let Some(glyphs) = child(cg, "Glyphs").and_then(|g| g.text()) {
                 for token in glyphs
@@ -3267,7 +3645,7 @@ fn validate_graphic_limits_with_budget(
                     "CGTransform CodeCount exceeds {MAX_TEXT_SLOTS}"
                 )));
             }
-            let code_position = match cg.attribute("CodePosition") {
+            let raw_code_position = match cg.attribute("CodePosition") {
                 Some(raw) => match raw.parse::<usize>() {
                     Ok(value) => value,
                     Err(_) => {
@@ -3280,6 +3658,7 @@ fn validate_graphic_limits_with_budget(
                 },
                 None => 0,
             };
+            let code_position = resolve_cg_code_position(raw_code_position, run_offset, run_len);
             let effective_code_count = code_count.max(1);
             let span_end = code_position
                 .checked_add(effective_code_count)
@@ -3564,14 +3943,22 @@ fn parse_matrix(s: &str) -> Option<Matrix> {
     }
 }
 
+fn layer_kind_rank(kind: LayerKind) -> u8 {
+    match kind {
+        LayerKind::Background => 0,
+        LayerKind::Body => 1,
+        LayerKind::Foreground => 2,
+        LayerKind::Custom => 3,
+    }
+}
+
 /// Resolve a path relative to a directory, normalising `.`/`..` and slashes.
+/// Both absolute (`/…`) and relative `ST_Loc` paths normalize `.` and `..` (§7.3 Table 2).
 fn join(dir: &str, rel: &str) -> String {
     let rel = rel.trim();
-    if rel.starts_with('/') {
-        return rel.trim_start_matches('/').to_string();
-    }
+    let base = if rel.starts_with('/') { "" } else { dir };
     let mut parts: Vec<&str> = Vec::new();
-    for seg in dir.split('/').chain(rel.split('/')) {
+    for seg in base.split('/').chain(rel.split('/')) {
         match seg {
             "" | "." => {}
             ".." => {
@@ -5088,5 +5475,367 @@ mod tests {
         assert!(matches!(&colors[2], OfdColor::Radial(color) if color.alpha == 103));
         assert!(matches!(&colors[3], OfdColor::Gouraud(color) if color.alpha == 104));
         assert!(matches!(&colors[4], OfdColor::LatticeGouraud(color) if color.alpha == 105));
+    }
+
+    #[test]
+    fn join_normalizes_absolute_dot_segments_and_root_relative_dot_slash() {
+        assert_eq!(
+            join("Doc_0/Pages", "/Doc_0/Pages/../Res/font.ttf"),
+            "Doc_0/Res/font.ttf"
+        );
+        assert_eq!(join("Doc_0", "/Doc_0/./Document.xml"), "Doc_0/Document.xml");
+        assert_eq!(join("", "./Doc_0/Document.xml"), "Doc_0/Document.xml");
+    }
+
+    #[test]
+    fn per_text_code_cg_transforms_do_not_overlap_or_drop_subsequent_runs() {
+        let xml = XmlDoc::parse(
+            r#"<Page xmlns="http://www.ofdspec.org/2016">
+                 <Content>
+                   <Layer ID="1">
+                     <TextObject ID="2" Boundary="0 0 20 10" Font="1" Size="4">
+                       <CGTransform CodePosition="0" CodeCount="1" GlyphCount="1">
+                         <Glyphs>100</Glyphs>
+                       </CGTransform>
+                       <TextCode X="0" Y="4">ab</TextCode>
+                       <CGTransform CodePosition="0" CodeCount="1" GlyphCount="1">
+                         <Glyphs>200</Glyphs>
+                       </CGTransform>
+                       <TextCode X="5" Y="4">cd</TextCode>
+                     </TextObject>
+                   </Layer>
+                 </Content>
+               </Page>"#,
+        )
+        .unwrap();
+        let mut budget = ParseBudget::default();
+        let validation = validate_graphic_limits_with_budget(xml.root_element(), &mut budget)
+            .expect("valid per-TextCode CGTransform sequence");
+        assert_eq!(validation.malformed, None);
+
+        let layers = parse_page_layers(xml.root_element());
+        let GraphicObject::Text(text) = &layers[0].objects[0] else {
+            panic!("expected TextObject");
+        };
+        assert_eq!(text.cg_transforms.len(), 2);
+        assert_eq!(text.cg_transforms[0].code_position, 0);
+        assert_eq!(text.cg_transforms[0].glyphs, vec![100]);
+        assert_eq!(text.cg_transforms[1].code_position, 2);
+        assert_eq!(text.cg_transforms[1].glyphs, vec![200]);
+    }
+
+    #[test]
+    fn template_z_order_places_body_layers_into_foreground_band_preserving_internal_order() {
+        let entries: &[(&str, &[u8])] = &[
+            (
+                "OFD.xml",
+                br#"<OFD xmlns="http://www.ofdspec.org/2016" Version="1.0" DocType="OFD">
+                      <DocBody>
+                        <DocRoot>./Doc_0/Document.xml</DocRoot>
+                      </DocBody>
+                    </OFD>"#,
+            ),
+            (
+                "Doc_0/Document.xml",
+                br#"<Document xmlns="http://www.ofdspec.org/2016">
+                      <CommonData>
+                        <MaxUnitID>10</MaxUnitID>
+                        <PageArea><PhysicalBox>0 0 20 20</PhysicalBox></PageArea>
+                        <TemplatePage ID="1" ZOrder="Foreground" BaseLoc="Tpls/Tpl_0.xml"/>
+                      </CommonData>
+                      <Pages><Page ID="2" BaseLoc="Pages/Page_0.xml"/></Pages>
+                    </Document>"#,
+            ),
+            (
+                "Doc_0/Tpls/Tpl_0.xml",
+                br#"<Page xmlns="http://www.ofdspec.org/2016">
+                      <Content>
+                        <Layer ID="3" Type="Foreground"/>
+                        <Layer ID="4" Type="Body"/>
+                      </Content>
+                    </Page>"#,
+            ),
+            (
+                "Doc_0/Pages/Page_0.xml",
+                br#"<Page xmlns="http://www.ofdspec.org/2016">
+                      <Template TemplateID="1"/>
+                      <Content><Layer ID="5" Type="Body"/></Content>
+                    </Page>"#,
+            ),
+        ];
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default();
+        for (name, data) in entries {
+            writer.start_file(*name, options).unwrap();
+            std::io::Write::write_all(&mut writer, data).unwrap();
+        }
+        let ofd_bytes = writer.finish().unwrap().into_inner();
+        let pkg = parse(ofd_bytes).unwrap();
+        let page = &pkg.documents[0].pages[0];
+        assert_eq!(page.layers.len(), 3);
+        // Template internal Body (ID 4) precedes internal Foreground (ID 3),
+        // and BOTH are mapped into the template's Foreground ZOrder band.
+        assert_eq!(page.layers[0].id, 4);
+        assert_eq!(page.layers[0].kind, LayerKind::Foreground);
+        assert_eq!(page.layers[1].id, 3);
+        assert_eq!(page.layers[1].kind, LayerKind::Foreground);
+        assert_eq!(page.layers[2].id, 5);
+        assert_eq!(page.layers[2].kind, LayerKind::Body);
+    }
+
+    #[test]
+    fn doc_info_permissions_v_preferences_attachments_custom_tags_and_outline_bookmark_parse() {
+        let entries: &[(&str, &[u8])] = &[
+            (
+                "OFD.xml",
+                br#"<OFD xmlns="http://www.ofdspec.org/2016" Version="1.1" DocType="OFD">
+                      <DocBody>
+                        <DocInfo>
+                          <DocID>doc-42</DocID>
+                          <Title>Spec Doc</Title>
+                          <Author>Alice</Author>
+                          <Subject>Compliance</Subject>
+                          <Abstract>Full metadata test</Abstract>
+                          <CreationDate>2026-01-01</CreationDate>
+                          <ModDate>2026-02-02</ModDate>
+                          <DocUsage>Normal</DocUsage>
+                          <Cover>Doc_0/Res/cover.png</Cover>
+                          <Keywords>
+                            <Keyword>OFD</Keyword>
+                            <Keyword>GB/T 33190</Keyword>
+                          </Keywords>
+                          <CustomDatas>
+                            <CustomData Name="InvoiceNo">12345678</CustomData>
+                            <CustomData Name="Category">Tax</CustomData>
+                          </CustomDatas>
+                        </DocInfo>
+                        <DocRoot>Doc_0/Document.xml</DocRoot>
+                      </DocBody>
+                    </OFD>"#,
+            ),
+            (
+                "Doc_0/Document.xml",
+                br#"<Document xmlns="http://www.ofdspec.org/2016">
+                      <CommonData>
+                        <MaxUnitID>30</MaxUnitID>
+                        <PageArea><PhysicalBox>0 0 100 100</PhysicalBox></PageArea>
+                      </CommonData>
+                      <Pages>
+                        <Page ID="1" BaseLoc="Pages/Page_0.xml"/>
+                        <Page ID="2" BaseLoc="Pages/Page_1.xml"/>
+                      </Pages>
+                      <Bookmarks>
+                        <Bookmark Name="Chapter2">
+                          <Dest Type="Fit" PageID="2"/>
+                        </Bookmark>
+                      </Bookmarks>
+                      <Outlines>
+                        <OutlineElem Title="Sec 1" Expanded="false" Count="1">
+                          <Actions>
+                            <Action Event="CLICK"><Goto><Bookmark Name="Chapter2"/></Goto></Action>
+                          </Actions>
+                          <OutlineElem Title="Sub 1.1"/>
+                        </OutlineElem>
+                      </Outlines>
+                      <Permissions>
+                        <Edit>false</Edit>
+                        <Annot>false</Annot>
+                        <Export>true</Export>
+                        <Signature>true</Signature>
+                        <Watermark>false</Watermark>
+                        <PrintScreen>false</PrintScreen>
+                        <Print Printable="true" Copies="3"/>
+                        <ValidPeriod StartDate="2026-01-01T00:00:00" EndDate="2027-01-01T00:00:00"/>
+                      </Permissions>
+                      <VPreferences>
+                        <PageMode>UseAttatchs</PageMode>
+                        <PageLayout>TwoPageL</PageLayout>
+                        <TabDisplay>FileName</TabDisplay>
+                        <HideToolbar>true</HideToolbar>
+                        <HideMenubar>false</HideMenubar>
+                        <HideWindowUI>true</HideWindowUI>
+                        <ZoomMode>FitWidth</ZoomMode>
+                      </VPreferences>
+                      <Annotations>Annots/Annotations.xml</Annotations>
+                      <Attachments>Attachs/Attachments.xml</Attachments>
+                      <CustomTags>Tags/CustomTags.xml</CustomTags>
+                    </Document>"#,
+            ),
+            (
+                "Doc_0/Pages/Page_0.xml",
+                br#"<Page xmlns="http://www.ofdspec.org/2016"><Content/></Page>"#,
+            ),
+            (
+                "Doc_0/Pages/Page_1.xml",
+                br#"<Page xmlns="http://www.ofdspec.org/2016"><Content/></Page>"#,
+            ),
+            (
+                "Doc_0/Annots/Annotations.xml",
+                br#"<Annotations xmlns="http://www.ofdspec.org/2016">
+                      <Page PageID="1"><FileLoc>Annot_0.xml</FileLoc></Page>
+                    </Annotations>"#,
+            ),
+            (
+                "Doc_0/Annots/Annot_0.xml",
+                br#"<PageAnnot xmlns="http://www.ofdspec.org/2016">
+                      <Annot ID="10" Type="Watermark" Creator="Tester" LastModDate="2026-02-02" Print="false">
+                        <Remark>Screen only</Remark>
+                        <Appearance>
+                          <PathObject ID="11" Boundary="0 0 10 10"><AbbreviatedData>M 0 0 L 10 10</AbbreviatedData></PathObject>
+                        </Appearance>
+                      </Annot>
+                    </PageAnnot>"#,
+            ),
+            (
+                "Doc_0/Attachs/Attachments.xml",
+                br#"<Attachments xmlns="http://www.ofdspec.org/2016">
+                      <Attachment ID="att-1" Name="invoice.xml" Format="xml" CreationDate="2026-01-01T10:00:00" Size="0.02" Visible="true" Usage="Invoice">
+                        <FileLoc>invoice.xml</FileLoc>
+                      </Attachment>
+                    </Attachments>"#,
+            ),
+            ("Doc_0/Attachs/invoice.xml", b"<eInvoice>ok</eInvoice>"),
+            (
+                "Doc_0/Tags/CustomTags.xml",
+                br#"<CustomTags xmlns="http://www.ofdspec.org/2016">
+                      <CustomTag NameSpace="urn:ofd:std">
+                        <SchemaLoc>std.xsd</SchemaLoc>
+                        <FileLoc>Tag_Std.xml</FileLoc>
+                      </CustomTag>
+                      <CustomTag TypeID="legacy-invoice">
+                        <FileLoc>Tag_Legacy.xml</FileLoc>
+                      </CustomTag>
+                    </CustomTags>"#,
+            ),
+            ("Doc_0/Tags/Tag_Std.xml", b"<Root><Item>1</Item></Root>"),
+            ("Doc_0/Tags/Tag_Legacy.xml", b"<Legacy><No>2</No></Legacy>"),
+        ];
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default();
+        for (name, data) in entries {
+            writer.start_file(*name, options).unwrap();
+            std::io::Write::write_all(&mut writer, data).unwrap();
+        }
+        let pkg = parse(writer.finish().unwrap().into_inner()).unwrap();
+        let doc = &pkg.documents[0];
+        assert!(
+            doc.warnings.is_empty(),
+            "optional Appearance/@Boundary and valid structures must produce zero warnings, got {:?}",
+            doc.warnings
+        );
+        assert_eq!(
+            doc.metadata.abstract_text.as_deref(),
+            Some("Full metadata test")
+        );
+        assert_eq!(doc.metadata.mod_date.as_deref(), Some("2026-02-02"));
+        assert_eq!(doc.metadata.doc_usage.as_deref(), Some("Normal"));
+        assert_eq!(doc.metadata.cover.as_deref(), Some("Doc_0/Res/cover.png"));
+        assert_eq!(doc.metadata.keywords, vec!["OFD", "GB/T 33190"]);
+        assert_eq!(
+            doc.metadata.custom_datas,
+            vec![
+                ("InvoiceNo".into(), "12345678".into()),
+                ("Category".into(), "Tax".into()),
+            ]
+        );
+        let perms = doc.permissions.as_ref().expect("permissions parsed");
+        assert!(!perms.edit);
+        assert!(!perms.annot);
+        assert!(perms.export);
+        assert!(!perms.watermark);
+        assert!(!perms.print_screen);
+        assert!(perms.printable);
+        assert_eq!(perms.print_copies, 3);
+        assert_eq!(perms.valid_start.as_deref(), Some("2026-01-01T00:00:00"));
+        assert_eq!(perms.valid_end.as_deref(), Some("2027-01-01T00:00:00"));
+
+        let vp = doc.v_preferences.as_ref().expect("v_preferences parsed");
+        assert_eq!(vp.page_mode.as_deref(), Some("UseAttatchs"));
+        assert_eq!(vp.page_layout.as_deref(), Some("TwoPageL"));
+        assert_eq!(vp.tab_display.as_deref(), Some("FileName"));
+        assert!(vp.hide_toolbar);
+        assert!(!vp.hide_menubar);
+        assert!(vp.hide_window_ui);
+        assert_eq!(vp.zoom_mode.as_deref(), Some("FitWidth"));
+
+        assert_eq!(doc.attachments.len(), 1);
+        assert_eq!(doc.attachments[0].id, "att-1");
+        assert_eq!(doc.attachments[0].name, "invoice.xml");
+        assert_eq!(doc.attachments[0].usage, "Invoice");
+        assert_eq!(doc.attachments[0].data, b"<eInvoice>ok</eInvoice>");
+
+        assert_eq!(doc.custom_tags.len(), 2);
+        assert_eq!(doc.custom_tags[0].namespace, "urn:ofd:std");
+        assert_eq!(
+            doc.custom_tags[0].schema_loc.as_deref(),
+            Some("Doc_0/Tags/std.xsd")
+        );
+        assert_eq!(
+            doc.custom_tags[0].content.as_deref(),
+            Some("<Root><Item>1</Item></Root>")
+        );
+        assert_eq!(doc.custom_tags[1].namespace, "legacy-invoice");
+        assert_eq!(
+            doc.custom_tags[1].content.as_deref(),
+            Some("<Legacy><No>2</No></Legacy>")
+        );
+
+        assert_eq!(doc.outline.len(), 1);
+        assert!(!doc.outline[0].expanded);
+        assert_eq!(doc.outline[0].count, Some(1));
+        assert_eq!(doc.outline[0].page_index, Some(1)); // resolved via Goto/Bookmark -> PageID=2
+        assert!(doc.outline[0].children[0].expanded); // default true
+
+        assert_eq!(doc.annotations.len(), 1);
+        assert_eq!(doc.annotations[0].appearance_boundary, None);
+    }
+
+    #[test]
+    fn gbk_and_gb2312_xml_are_decoded() {
+        for decl in ["GBK", "GB2312"] {
+            let src = format!(
+                "<?xml version=\"1.0\" encoding=\"{decl}\"?><OFD xmlns=\"http://www.ofdspec.org/2016\">中文测试</OFD>"
+            );
+            let (encoded, _, had_errors) = encoding_rs::GB18030.encode(&src);
+            assert!(!had_errors);
+            let decoded = decode_xml(&encoded, "test.xml").unwrap();
+            assert!(decoded.contains("中文测试"));
+        }
+    }
+
+    #[test]
+    fn text_code_decodes_utf16_surrogate_pairs_and_preserves_lone_surrogates() {
+        assert_eq!(decode_text_code(r"A\4E2D\D840\DC00B"), "A中\u{20000}B");
+        assert_eq!(decode_text_code(r"\D800\0041"), r"\D800A");
+    }
+
+    #[test]
+    fn pattern_cell_content_thumbnail_and_empty_dash_pattern_override_parse() {
+        let xml = XmlDoc::parse(
+            r#"<Page xmlns="http://www.ofdspec.org/2016">
+                 <Content>
+                   <Layer ID="1">
+                     <PathObject ID="2" Boundary="0 0 10 10" DashPattern="" Fill="true">
+                       <FillColor>
+                         <Pattern Width="4" Height="4">
+                           <CellContent Thumbnail="42"/>
+                         </Pattern>
+                       </FillColor>
+                       <AbbreviatedData>M 0 0 L 10 10</AbbreviatedData>
+                     </PathObject>
+                   </Layer>
+                 </Content>
+               </Page>"#,
+        )
+        .unwrap();
+        let layers = parse_page_layers(xml.root_element());
+        let GraphicObject::Path(path) = &layers[0].objects[0] else {
+            panic!("expected PathObject");
+        };
+        assert_eq!(path.common.dash_pattern, Some(Vec::new()));
+        let Some(OfdColor::Pattern(pattern)) = &path.fill_color else {
+            panic!("expected Pattern color");
+        };
+        assert_eq!(pattern.thumbnail, Some(42));
     }
 }
