@@ -2483,6 +2483,41 @@ fn digest_status_name(status: DigestStatus) -> &'static str {
 ///    (so Windows/macOS local exact fonts like SimSun/SimHei always win).
 /// 2. Bundled SIL OFL 1.1 Noto SC fallback fonts.
 /// 3. Common local CJK system fonts.
+fn face_source_path(database: &fontdb::Database, id: fontdb::ID) -> Option<PathBuf> {
+    match &database.face(id)?.source {
+        fontdb::Source::File(path) | fontdb::Source::SharedFile(path, _) => Some(path.clone()),
+        fontdb::Source::Binary(_) => None,
+    }
+}
+
+fn load_system_face(
+    database: &fontdb::Database,
+    id: fontdb::ID,
+    seen_faces: &mut HashSet<fontdb::ID>,
+    seen_files: &mut HashSet<PathBuf>,
+    fonts: &mut Vec<Arc<Vec<u8>>>,
+    font_bytes: &mut u64,
+) {
+    if !seen_faces.insert(id) {
+        return;
+    }
+    // `.ttc` font collections (e.g. macOS Songti.ttc = 64 MB) contain
+    // multiple families and weights in one file; load each file once.
+    if let Some(path) = face_source_path(database, id) {
+        if !seen_files.insert(path) {
+            return;
+        }
+    }
+    let data = database
+        .with_face_data(id, |data, _| {
+            fallback_font_fits(fonts.len(), *font_bytes, data.len()).then(|| data.to_vec())
+        })
+        .flatten();
+    if let Some(data) = data {
+        push_fallback_font(fonts, font_bytes, data);
+    }
+}
+
 fn load_fallback_fonts(
     document: &ofd_core::Document,
     resource_dir: Option<&Path>,
@@ -2495,6 +2530,7 @@ fn load_fallback_fonts(
 
     let mut queried = HashSet::new();
     let mut seen_faces = HashSet::new();
+    let mut seen_files = HashSet::new();
 
     // 1. Exact declared families from local OS first.
     let declared_names = document.resources.fonts.iter().flat_map(|font| {
@@ -2512,23 +2548,19 @@ fn load_fallback_fonts(
             break;
         }
         for weight in [fontdb::Weight::NORMAL, fontdb::Weight::BOLD] {
-            let Some(id) = database.query(&fontdb::Query {
+            if let Some(id) = database.query(&fontdb::Query {
                 families: &[fontdb::Family::Name(family)],
                 weight,
                 ..Default::default()
-            }) else {
-                continue;
-            };
-            if seen_faces.insert(id) {
-                let data = database
-                    .with_face_data(id, |data, _| {
-                        fallback_font_fits(fonts.len(), font_bytes, data.len())
-                            .then(|| data.to_vec())
-                    })
-                    .flatten();
-                if let Some(data) = data {
-                    push_fallback_font(&mut fonts, &mut font_bytes, data);
-                }
+            }) {
+                load_system_face(
+                    &database,
+                    id,
+                    &mut seen_faces,
+                    &mut seen_files,
+                    &mut fonts,
+                    &mut font_bytes,
+                );
             }
         }
     }
@@ -2544,11 +2576,15 @@ fn load_fallback_fonts(
         }
     }
 
-    // 3. Common system CJK fallback families.
+    // 3. Common system CJK fallback families (file-deduplicated).
     let common_families = [
         "Songti SC",
         "STSong",
         "SimSun",
+        "STKaiti",
+        "Kaiti SC",
+        "STFangsong",
+        "Fangsong SC",
         "PingFang SC",
         "Heiti SC",
         "STHeiti",
@@ -2561,10 +2597,6 @@ fn load_fallback_fonts(
         "Source Han Serif SC",
         "WenQuanYi Micro Hei",
         "Arial Unicode MS",
-        "STKaiti",
-        "Kaiti SC",
-        "STFangsong",
-        "Fangsong SC",
     ];
     for family in common_families {
         let key = family.trim().to_lowercase();
@@ -2574,20 +2606,20 @@ fn load_fallback_fonts(
         if queried.len() > MAX_FONT_FAMILY_QUERIES {
             break;
         }
-        let Some(id) = database.query(&fontdb::Query {
-            families: &[fontdb::Family::Name(family)],
-            ..Default::default()
-        }) else {
-            continue;
-        };
-        if seen_faces.insert(id) {
-            let data = database
-                .with_face_data(id, |data, _| {
-                    fallback_font_fits(fonts.len(), font_bytes, data.len()).then(|| data.to_vec())
-                })
-                .flatten();
-            if let Some(data) = data {
-                push_fallback_font(&mut fonts, &mut font_bytes, data);
+        for weight in [fontdb::Weight::NORMAL, fontdb::Weight::BOLD] {
+            if let Some(id) = database.query(&fontdb::Query {
+                families: &[fontdb::Family::Name(family)],
+                weight,
+                ..Default::default()
+            }) {
+                load_system_face(
+                    &database,
+                    id,
+                    &mut seen_faces,
+                    &mut seen_files,
+                    &mut fonts,
+                    &mut font_bytes,
+                );
             }
         }
     }

@@ -79,6 +79,10 @@ const FONT_ALIAS_GROUPS: &[&[&str]] = &[
         "LXGW WenKai",
         "LXGW WenKai Lite",
         "Noto Serif SC",
+        "Noto Serif CJK SC",
+        "Source Han Serif SC",
+        "Songti SC",
+        "STSong",
     ],
     // 仿宋 (FangSong)
     &[
@@ -91,6 +95,10 @@ const FONT_ALIAS_GROUPS: &[&[&str]] = &[
         "Zhuque Fangsong",
         "朱雀仿宋",
         "Noto Serif SC",
+        "Noto Serif CJK SC",
+        "Source Han Serif SC",
+        "Songti SC",
+        "STSong",
     ],
     // 微软雅黑 / 苹方 (modern UI sans)
     &[
@@ -201,6 +209,10 @@ impl FontDescriptor {
             serif: font.serif,
             fixed_width: font.fixed_width,
         }
+    }
+
+    fn prefers_serif(&self) -> bool {
+        self.serif || family_is_serif(&self.family)
     }
 
     fn effective_style(&self, text_style: FontStyleRequest) -> FontStyleRequest {
@@ -390,7 +402,7 @@ impl FontResolver {
         // 3. Generic CJK fallbacks, again bundled first. These are *not* the
         //    declared font, so CGTransform glyph indices must not be trusted.
         if charset_prefers_cjk(descriptor.charset.as_deref()) {
-            for family in ordered_cjk_fallbacks(descriptor.serif) {
+            for family in ordered_cjk_fallbacks(descriptor.prefers_serif()) {
                 if let Some(font) = self.query(family, style, false) {
                     if !descriptor.fixed_width || resolved_font_is_monospaced(&self.bundled, &font)
                     {
@@ -545,9 +557,11 @@ fn charset_prefers_cjk(charset: Option<&str>) -> bool {
 
 fn family_is_serif(family: &str) -> bool {
     let family = family.to_ascii_lowercase();
-    ["serif", "song", "simsun", "fangsong", "ming"]
-        .iter()
-        .any(|marker| family.contains(marker))
+    [
+        "serif", "song", "simsun", "fangsong", "ming", "kai", "wenkai", "宋", "楷", "仿宋",
+    ]
+    .iter()
+    .any(|marker| family.contains(marker))
 }
 
 fn family_is_cjk(family: &str) -> bool {
@@ -599,7 +613,7 @@ fn font_match_score(
     };
     (
         descriptor.fixed_width && !face.monospaced,
-        face_is_serif != descriptor.serif,
+        face_is_serif != descriptor.prefers_serif(),
         charset_prefers_cjk(descriptor.charset.as_deref()) && !face_is_cjk,
         style_distance,
         face.weight.0.abs_diff(style.weight),
@@ -734,5 +748,39 @@ mod tests {
         assert!(embedded_resolver
             .fallback_for_char_styled(43, 400, false, character)
             .is_none());
+    }
+
+    #[test]
+    fn kai_and_fangsong_infer_serif_even_when_xml_omits_serif_flag() {
+        for name in [
+            "楷体",
+            "方正楷体简体",
+            "KaiTi_GB2312",
+            "仿宋",
+            "仿宋_GB2312",
+            "宋体",
+        ] {
+            let desc = FontDescriptor::from_font(&Font {
+                id: 1,
+                font_name: name.into(),
+                serif: false,
+                ..Default::default()
+            });
+            assert!(desc.prefers_serif(), "{name} should infer serif fallback");
+        }
+        for name in ["黑体", "SimHei", "微软雅黑", "PingFang SC"] {
+            let desc = FontDescriptor::from_font(&Font {
+                id: 1,
+                font_name: name.into(),
+                serif: false,
+                ..Default::default()
+            });
+            assert!(!desc.prefers_serif(), "{name} should remain sans-serif");
+        }
+        // When serif is inferred, CJK fallbacks put Song/Serif ahead of Heiti/Sans.
+        let ordered = ordered_cjk_fallbacks(true);
+        let song_pos = ordered.iter().position(|&f| f == "STSong").unwrap();
+        let heiti_pos = ordered.iter().position(|&f| f == "Heiti SC").unwrap();
+        assert!(song_pos < heiti_pos);
     }
 }

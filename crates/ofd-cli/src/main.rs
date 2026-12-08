@@ -1311,18 +1311,109 @@ fn read_limited<R: Read>(reader: R, declared: u64, limit: u64) -> std::io::Resul
     Ok(bytes)
 }
 
+fn face_source_path(database: &fontdb::Database, id: fontdb::ID) -> Option<PathBuf> {
+    match &database.face(id)?.source {
+        fontdb::Source::File(path) | fontdb::Source::SharedFile(path, _) => Some(path.clone()),
+        fontdb::Source::Binary(_) => None,
+    }
+}
+
+fn load_system_face(
+    database: &fontdb::Database,
+    id: fontdb::ID,
+    seen_faces: &mut std::collections::HashSet<fontdb::ID>,
+    seen_files: &mut std::collections::HashSet<PathBuf>,
+    fonts: &mut Vec<Arc<Vec<u8>>>,
+    font_bytes: &mut u64,
+) {
+    if !seen_faces.insert(id) {
+        return;
+    }
+    // `.ttc` font collections (e.g. macOS Songti.ttc = 64 MB) contain
+    // multiple families and weights in a single file; reading the same file
+    // once registers every face inside it without blowing the memory budget.
+    if let Some(path) = face_source_path(database, id) {
+        if !seen_files.insert(path) {
+            return;
+        }
+    }
+    let data = database
+        .with_face_data(id, |data, _| {
+            fallback_font_fits(fonts.len(), *font_bytes, data.len()).then(|| data.to_vec())
+        })
+        .flatten();
+    if let Some(data) = data {
+        push_fallback_font(fonts, font_bytes, data);
+    }
+}
+
 /// Load local OS exact declared fonts first, followed by SIL OFL 1.1 bundled
-/// fallback fonts and common system CJK fonts.
+/// fallback fonts and deduplicated common system CJK fonts.
 fn load_fallback_fonts(doc: &ofd_core::Document) -> Vec<Arc<Vec<u8>>> {
     let mut fonts = Vec::new();
     let mut font_bytes = 0u64;
 
     let mut database = fontdb::Database::new();
     database.load_system_fonts();
+
+    let mut queried = std::collections::HashSet::new();
+    let mut seen_faces = std::collections::HashSet::new();
+    let mut seen_files = std::collections::HashSet::new();
+
+    // 1. Load local OS fonts matching the OFD document's exact declared FamilyName
+    //    and FontName FIRST (e.g. SimSun/SimHei on Windows or locally installed fonts).
+    let declared_names = doc.resources.fonts.iter().flat_map(|font| {
+        font.family_name
+            .as_deref()
+            .into_iter()
+            .chain(std::iter::once(font.font_name.as_str()))
+    });
+
+    for family in declared_names {
+        let key = family.trim().to_lowercase();
+        if key.is_empty() || !queried.insert(key) {
+            continue;
+        }
+        if queried.len() > MAX_FONT_FAMILY_QUERIES {
+            break;
+        }
+        for weight in [fontdb::Weight::NORMAL, fontdb::Weight::BOLD] {
+            if let Some(id) = database.query(&fontdb::Query {
+                families: &[fontdb::Family::Name(family)],
+                weight,
+                ..Default::default()
+            }) {
+                load_system_face(
+                    &database,
+                    id,
+                    &mut seen_faces,
+                    &mut seen_files,
+                    &mut fonts,
+                    &mut font_bytes,
+                );
+            }
+        }
+    }
+
+    // 2. Append deterministic SIL OFL 1.1 bundled fallback fonts BEFORE large
+    //    system CJK collections so Noto Serif/Sans SC are never starved.
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../ofd-core/assets/fonts");
+    for data in ofd_core::fonts::BUNDLED_OFL_FONTS
+        .iter()
+        .filter_map(|name| std::fs::read(dir.join(name)).ok())
+    {
+        push_fallback_font(&mut fonts, &mut font_bytes, data);
+    }
+
+    // 3. Common system CJK fallback families (file-deduplicated).
     let common_families = [
         "Songti SC",
         "STSong",
         "SimSun",
+        "STKaiti",
+        "Kaiti SC",
+        "STFangsong",
+        "Fangsong SC",
         "PingFang SC",
         "Heiti SC",
         "STHeiti",
@@ -1335,24 +1426,8 @@ fn load_fallback_fonts(doc: &ofd_core::Document) -> Vec<Arc<Vec<u8>>> {
         "Source Han Serif SC",
         "WenQuanYi Micro Hei",
         "Arial Unicode MS",
-        "STKaiti",
-        "Kaiti SC",
-        "STFangsong",
-        "Fangsong SC",
     ];
-
-    // 1. Load local OS fonts matching the OFD document's exact declared FamilyName
-    //    and FontName FIRST (e.g. SimSun/SimHei on Windows or locally installed fonts).
-    let mut queried = std::collections::HashSet::new();
-    let mut seen_faces = std::collections::HashSet::new();
-    let declared_names = doc.resources.fonts.iter().flat_map(|font| {
-        font.family_name
-            .as_deref()
-            .into_iter()
-            .chain(std::iter::once(font.font_name.as_str()))
-    });
-
-    for family in declared_names.chain(common_families) {
+    for family in common_families {
         let key = family.trim().to_lowercase();
         if key.is_empty() || !queried.insert(key) {
             continue;
@@ -1361,34 +1436,21 @@ fn load_fallback_fonts(doc: &ofd_core::Document) -> Vec<Arc<Vec<u8>>> {
             break;
         }
         for weight in [fontdb::Weight::NORMAL, fontdb::Weight::BOLD] {
-            let Some(id) = database.query(&fontdb::Query {
+            if let Some(id) = database.query(&fontdb::Query {
                 families: &[fontdb::Family::Name(family)],
                 weight,
                 ..Default::default()
-            }) else {
-                continue;
-            };
-            if seen_faces.insert(id) {
-                let data = database
-                    .with_face_data(id, |data, _| {
-                        fallback_font_fits(fonts.len(), font_bytes, data.len())
-                            .then(|| data.to_vec())
-                    })
-                    .flatten();
-                if let Some(data) = data {
-                    push_fallback_font(&mut fonts, &mut font_bytes, data);
-                }
+            }) {
+                load_system_face(
+                    &database,
+                    id,
+                    &mut seen_faces,
+                    &mut seen_files,
+                    &mut fonts,
+                    &mut font_bytes,
+                );
             }
         }
-    }
-
-    // 2. Append deterministic SIL OFL 1.1 bundled fallback fonts.
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../ofd-core/assets/fonts");
-    for data in ofd_core::fonts::BUNDLED_OFL_FONTS
-        .iter()
-        .filter_map(|name| std::fs::read(dir.join(name)).ok())
-    {
-        push_fallback_font(&mut fonts, &mut font_bytes, data);
     }
 
     fonts
