@@ -1265,13 +1265,50 @@ impl<'s, 'a> RenderCtx<'s, 'a> {
             for (k, slot) in slots.iter().enumerate() {
                 let face = &parsed_faces[slot.face_index];
                 let gscale = font_scales[slot.face_index];
+                // Compute explicit OFD advance for this slot first so we know
+                // the horizontal cell budget assigned by the producer.
+                let fallback = if run.delta_x.is_empty() && run.delta_y.is_empty() {
+                    let adv = glyph_advance(slot.gid, face, gscale, t.font_size) * h_scale;
+                    read_advance_vector(adv, read_direction)
+                } else {
+                    (0.0, 0.0)
+                };
+                let dx = advance(&run.delta_x, k, fallback.0);
+                let dy = advance(&run.delta_y, k, fallback.1);
+
+                // Cross-platform substitute-font metric fitting:
+                // Many Chinese OFD invoices declare Windows `宋体` (`SimSun`),
+                // where all ASCII letters (`Q`, `H`, `Y`, `W`, ...) are half-width
+                // monospace (0.5 em), and emit explicit `DeltaX = 0.5 * Size`.
+                // When substituted with proportional-Latin CJK fonts (e.g. macOS
+                // `STSong` or `Noto Serif SC`, where `Q`/`H` are 0.76-0.85 em),
+                // unscaled glyphs collide into the next character. Condense only
+                // over-wide substituted glyphs horizontally to fit their explicit
+                // `DeltaX` slot while preserving exact OFD glyph coordinates.
+                let mut glyph_h_scale = h_scale;
+                if slot.draw
+                    && !resolved_fonts[slot.face_index].trusted_glyph_ids
+                    && read_direction == 0
+                    && char_direction == 0
+                    && !run.delta_x.is_empty()
+                    && dy.abs() < 1e-4
+                    && dx >= t.font_size * h_scale * 0.25
+                    && (k + 1 < slots.len() || k < run.delta_x.len())
+                {
+                    let natural_adv = glyph_advance(slot.gid, face, gscale, t.font_size) * h_scale;
+                    if natural_adv > dx * 1.08 {
+                        let fit = (dx / natural_adv).clamp(0.45, 1.0);
+                        glyph_h_scale = h_scale * fit;
+                    }
+                }
+
                 if slot.draw {
                     let mut ob = GlyphOutline {
                         builder: &mut builder,
                         pen_x,
                         pen_y,
                         scale: gscale,
-                        h_scale,
+                        h_scale: glyph_h_scale,
                         angle: char_direction as f32,
                         italic_shear: italic_shears[slot.face_index],
                     };
@@ -1282,21 +1319,8 @@ impl<'s, 'a> RenderCtx<'s, 'a> {
                         );
                     }
                 }
-                // Advance by the explicit OFD delta. When the DeltaX list is
-                // shorter than the glyph count, repeat its last value (producers
-                // emit a single advance for uniform-width CJK runs and rely on the
-                // reader to extend it). Fall back to the font's horizontal glyph
-                // advance only when the run has *no* explicit positioning on either
-                // axis — vertical text (DeltaY present, DeltaX absent) has X
-                // advance 0.
-                let fallback = if run.delta_x.is_empty() && run.delta_y.is_empty() {
-                    let adv = glyph_advance(slot.gid, face, gscale, t.font_size) * h_scale;
-                    read_advance_vector(adv, read_direction)
-                } else {
-                    (0.0, 0.0)
-                };
-                pen_x += advance(&run.delta_x, k, fallback.0);
-                pen_y += advance(&run.delta_y, k, fallback.1);
+                pen_x += dx;
+                pen_y += dy;
             }
         }
         Ok(builder.finish())
@@ -7486,5 +7510,110 @@ mod tests {
             &[40, 180, 40],
             "AdobeRGB ICC conversion must transform RGB values into sRGB"
         );
+    }
+
+    #[test]
+    fn substitute_font_condenses_overwide_glyphs_to_delta_x_slot_without_altering_embedded() {
+        // Minimal font: glyph 'Q' has advance=1.0em and filled box x=[0, 0.8em].
+        // When placed in DeltaX=0.5em slots (5mm at Size=10mm):
+        // - Substituted font ("宋体" -> "STSong") condenses by 0.5x so the first
+        //   glyph ends at x=4.0mm, leaving x=4.5mm white (no collision into x=5.0mm).
+        // - Embedded and exact-declared fonts are untouched, so x=4.5mm is black.
+        let face_bytes = test_font("STSong", 'Q');
+        let make_doc = |font: Font| {
+            let mut resources = Resources::default();
+            resources.fonts.push(font);
+            let text = GraphicObject::Text(TextObject {
+                common: GraphicCommon {
+                    id: 1,
+                    boundary: Rect::new(0.0, 0.0, 20.0, 20.0),
+                    ..Default::default()
+                },
+                font_id: 6,
+                font_size: 10.0,
+                stroke: false,
+                fill: true,
+                h_scale: 1.0,
+                read_direction: Direction(0),
+                char_direction: Direction(0),
+                weight: 400,
+                italic: false,
+                fill_color: Some(Color::BLACK.into()),
+                stroke_color: None,
+                cg_transforms: Vec::new(),
+                runs: vec![TextRun {
+                    origin_x: 0.0,
+                    origin_y: 12.0,
+                    text: "QQ".into(),
+                    delta_x: vec![5.0, 5.0],
+                    delta_y: Vec::new(),
+                }],
+            });
+            let mut doc = doc_with_objects(vec![text], resources);
+            doc.page_area.physical_box = Some(Rect::new(0.0, 0.0, 20.0, 20.0));
+            doc
+        };
+
+        let sample_gap = |bmp: &Bitmap| {
+            let gx = (4.5 / 20.0 * bmp.width as f32).round() as u32;
+            let gy = (8.0 / 20.0 * bmp.height as f32).round() as u32;
+            pixel(bmp, gx, gy)
+        };
+        let sample_body = |bmp: &Bitmap| {
+            let bx = (2.0 / 20.0 * bmp.width as f32).round() as u32;
+            let by = (8.0 / 20.0 * bmp.height as f32).round() as u32;
+            pixel(bmp, bx, by)
+        };
+
+        // 1. Substituted font: "宋体" resolved via alias "STSong" -> condensed, no collision!
+        let sub_doc = make_doc(Font {
+            id: 6,
+            font_name: "宋体".into(),
+            ..Default::default()
+        });
+        let sub_bmp = render_page_with(
+            &sub_doc,
+            0,
+            144.0,
+            &RenderOptions {
+                fallback_fonts: vec![face_bytes.clone()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(sample_body(&sub_bmp), [0, 0, 0, 255]);
+        assert_eq!(
+            sample_gap(&sub_bmp),
+            [255, 255, 255, 255],
+            "substituted over-wide glyph must condense to stay clear of the next DeltaX slot"
+        );
+
+        // 2. Embedded font: authentic glyph outline must NOT be condensed.
+        let emb_doc = make_doc(Font {
+            id: 6,
+            font_name: "宋体".into(),
+            data: Some(face_bytes.as_ref().clone()),
+            ..Default::default()
+        });
+        let emb_bmp = render_page_with(&emb_doc, 0, 144.0, &RenderOptions::default()).unwrap();
+        assert_eq!(sample_gap(&emb_bmp), [0, 0, 0, 255]);
+
+        // 3. Exact declared host font: authentic outline must NOT be condensed.
+        let exact_doc = make_doc(Font {
+            id: 6,
+            font_name: "STSong".into(),
+            ..Default::default()
+        });
+        let exact_bmp = render_page_with(
+            &exact_doc,
+            0,
+            144.0,
+            &RenderOptions {
+                fallback_fonts: vec![face_bytes],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(sample_gap(&exact_bmp), [0, 0, 0, 255]);
     }
 }
